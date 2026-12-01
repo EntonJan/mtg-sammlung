@@ -1,6 +1,9 @@
 /* Spieltisch (aus der MTG Lounge) – Onyx-Gold */
 @tailwind components;
 @tailwind utilities;
+/* Kein @tailwind base: ohne Standardwerte der Transform-Variablen wirken die translate-, scale- und rotate-Klassen nicht.
+   Auf jedem Element gesetzt (wie Tailwinds Basisschicht), damit Werte nicht an Kinder vererbt werden. */
+.arena-root, .arena-root *, .arena-root ::before, .arena-root ::after { --tw-translate-x: 0; --tw-translate-y: 0; --tw-rotate: 0; --tw-skew-x: 0; --tw-skew-y: 0; --tw-scale-x: 1; --tw-scale-y: 1; }
 
 .arena-root { position: fixed; inset: 0; z-index: 900; background: radial-gradient(ellipse at 50% 40%, #1b1915 0%, #0f0e0c 70%); color: #e8dfc8; font-family: 'EB Garamond', Georgia, serif; overflow: hidden; }
 .arena-root h1, .arena-root h2, .arena-root h3 { font-family: 'Cinzel', serif; letter-spacing: .03em; font-weight: 600; margin: 0; }

@@ -81,6 +81,16 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
         const WORD_TO_NUMBER = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
         const NAMED_ARTIFACT_TOKENS = ['Treasure', 'Clue', 'Food', 'Powerstone', 'Map', 'Blood', 'Incubator', 'Gold', 'Junk', 'Lander', 'Walker', 'Shard', 'Gnome', 'Vial', 'Ticket', 'Scion', 'Saproling', 'Thopter'];
         const COLOR_WORDS = { white: 'W', blue: 'U', black: 'B', red: 'R', green: 'G', colorless: 'C' };
+        // Regeltext der vordefinierten Artefakt-Token (für Anzeige/Vorschau)
+        const NAMED_TOKEN_TEXT = {
+            Treasure: '{T}, Sacrifice this artifact: Add one mana of any color.',
+            Food: '{2}, {T}, Sacrifice this artifact: You gain 3 life.',
+            Clue: '{2}, Sacrifice this artifact: Draw a card.',
+            Blood: '{1}, {T}, Discard a card, Sacrifice this artifact: Draw a card.',
+            Map: '{1}, {T}, Sacrifice this artifact: Target creature you control explores. Activate only as a sorcery.',
+            Powerstone: "{T}: Add {C}. This mana can't be spent to cast a nonartifact spell.",
+            Gold: 'Sacrifice this artifact: Add one mana of any color.',
+        };
 
         // The 7 predefined Role tokens (Comprehensive Rules 111.10j-r). These are Aura enchantment tokens
         // that must be attached to a creature - structurally different from the "[P/T] [color] [type]
@@ -309,9 +319,14 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
 
         // ── KEYWORD HELPERS ──────────────────────────────────────────────────────
         // All checks read from oracle_text so they work on any card regardless of format.
+        // Karten/Kampfeinträge mit berechneten Schlüsselwörtern (kwc = true, siehe statsOf/withStats) prüfen nur diese Liste;
+        // alles andere wie bisher über den Regeltext.
         const kw = (card, word) => {
+            const w = word.toLowerCase();
+            // (nur für Schlüsselwörter aus KEYWORD_DEFS – Undying, Persist, Toxic … stehen nie in der berechneten Liste)
+            if (card?.kwc && Array.isArray(card.keywords) && KW_KEYS.some(k => w === k || w.startsWith(k + ' '))) return card.keywords.some(k => k === w || w.startsWith(k + ' ') || k.startsWith(w));
             const t = (card?.oracle_text || '') + ' ' + (card?.keywords?.join(' ') || '');
-            return t.toLowerCase().includes(word.toLowerCase());
+            return t.toLowerCase().includes(w);
         };
         const hasFlying      = c => kw(c, 'flying');
         const hasReach       = c => kw(c, 'reach');
@@ -407,6 +422,239 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             return [p + d, t + d];
         };
         const hasPTData = (card) => !!(card && (card.p_t || (card.power !== undefined && card.power !== null) || (card.toughness !== undefined && card.toughness !== null)));
+
+        // ── SCHLÜSSELWÖRTER (Token, Karten, verliehen durch Auren/Ausrüstung/Anthems/Marker) ──────────
+        // [Schlüssel (englisch, klein), deutscher Name, Kürzel für den Chip]
+        const KEYWORD_DEFS = [
+            ['flying', 'Fliegend', 'Flug'], ['reach', 'Reichweite', 'Reich'], ['vigilance', 'Wachsamkeit', 'Wach'],
+            ['trample', 'Trampelschaden', 'Tramp'], ['haste', 'Eile', 'Eile'], ['deathtouch', 'Todesberührung', 'Tod'],
+            ['lifelink', 'Lebensverknüpfung', 'Lebv'], ['first strike', 'Erstschlag', 'Erst'], ['double strike', 'Doppelschlag', 'Dopp'],
+            ['menace', 'Bedrohlich', 'Bedr'], ['hexproof', 'Fluchsicher', 'Fluch'], ['indestructible', 'Unzerstörbar', 'Unz'],
+            ['defender', 'Verteidiger', 'Vert'], ['ward', 'Abwehr', 'Abw'], ['protection', 'Schutz', 'Schutz'], ['infect', 'Infizierend', 'Inf'],
+            ['shroud', 'Fluchsicher (Shroud)', 'Shr'], ['flash', 'Aufblitzen', 'Blitz'],
+        ];
+        const KW_KEYS = KEYWORD_DEFS.map(d => d[0]);
+        const KW_DE = Object.fromEntries(KEYWORD_DEFS.map(d => [d[0], d[1]]));
+        const KW_SHORT = Object.fromEntries(KEYWORD_DEFS.map(d => [d[0], d[2]]));
+        // Schlüsselwort-Marker aus dem Kontextmenü („Marker legen“) → Schlüssel
+        const KW_COUNTER = { flying: 'flying', trampelschaden: 'trample', todesberührung: 'deathtouch', lifelink: 'lifelink', haste: 'haste', vigilance: 'vigilance', 'first strike': 'first strike', 'double strike': 'double strike', indestructible: 'indestructible', hexproof: 'hexproof', menace: 'menace', reach: 'reach' };
+        // Ein Stück einer Schlüsselwortzeile („Ward {2}“, „Protection from red“) → Schlüssel oder null
+        const kwKeyOf = (piece) => {
+            const p = String(piece || '').toLowerCase().trim().replace(/\.$/, '');
+            if (!p) return null;
+            if (/^ward\b/.test(p)) return 'ward';
+            if (/^protection from\b/.test(p)) return 'protection';
+            return KW_KEYS.includes(p) ? p : null;
+        };
+        // Alle bekannten Schlüsselwörter einer Aufzählung („flying and vigilance“, „flying, haste“) – Text in Anführungszeichen
+        // (eigene Fähigkeiten des Tokens) zählt nicht.
+        const parseKeywordList = (phrase) => {
+            const t = String(phrase || '').split('"')[0].toLowerCase();
+            const found = [];
+            KW_KEYS.forEach(k => {
+                const re = k === 'protection' ? /\bprotection from\b/ : new RegExp(`\\b${k}\\b`);
+                const m = t.match(re);
+                if (m) found.push([m.index, k]);
+            });
+            return found.sort((a, b) => a[0] - b[0]).map(x => x[1]);
+        };
+        // Eigene Schlüsselwörter einer Karte: reine Schlüsselwortzeilen im Regeltext („Flying, vigilance“), Token-Fähigkeitstext,
+        // gespeicherte `keywords` von Token (selbst erstellt) und Schlüsselwort-Marker.
+        const kwLineCache = new Map();
+        const ownKeywords = (card) => {
+            if (!card) return [];
+            const text = String((card.faceIndex != null ? card.oracle_text : getOracleTextForParsing(card)) || card.oracle_text || '');
+            let fromText = kwLineCache.get(text);
+            if (!fromText) {
+                fromText = [];
+                text.replace(/\([^)]*\)/g, '').split(/\n+/).forEach(line => {
+                    const pieces = line.split(/,\s*|;\s*/).map(x => x.trim()).filter(Boolean);
+                    if (!pieces.length) return;
+                    const keys = pieces.map(kwKeyOf);
+                    if (keys.every(Boolean)) fromText.push(...keys);
+                });
+                kwLineCache.set(text, fromText);
+            }
+            const out = new Set(fromText);
+            if (card.isToken) {
+                (Array.isArray(card.keywords) ? card.keywords : []).map(kwKeyOf).filter(Boolean).forEach(k => out.add(k));
+                if (card.ability) parseKeywordList(card.ability).forEach(k => out.add(k));
+            }
+            (card.counters || []).forEach(c => { const k = KW_COUNTER[String(c?.type || '').toLowerCase()]; if (k && c.count > 0) out.add(k); });
+            return [...out];
+        };
+
+        // ── STÄRKE/WIDERSTAND: Grundwerte + Marker + Auren/Ausrüstung + Anthems + manuelle Änderung ──────────
+        let arenaTurnKey = null; // aktueller Zug (GameSim setzt ihn bei jedem Rendern) – für „bis Zugende“
+        const signedNum = (s) => Number(String(s).replace('−', '-').replace('+', '')) || 0;
+        const ptChangeRe = /\bgets? ([+\-−]\d+)\/([+\-−]\d+)/i;
+        // „Equipped/Enchanted creature gets +X/+Y [and has …]“ / „… has …“ eines Anhangs → { p, t, kws } oder null
+        const attachBonusCache = new Map();
+        const attachBonus = (att) => {
+            const text = hintText(att);
+            if (attachBonusCache.has(text)) return attachBonusCache.get(text);
+            let p = 0, t = 0; const kws = [];
+            hintSentences(att).forEach(raw => {
+                const s = raw.replace(/^[A-Za-z][A-Za-z' ]*\s+[—–-]\s+/, '');
+                if (!/^(equipped|enchanted) creature (gets|has)\b/i.test(s)) return;
+                if (/\bfor each\b|\bas long as\b|\bif\b|\bwhere x\b|\bunless\b/i.test(s)) return;
+                const m = s.match(ptChangeRe);
+                if (m) { p += signedNum(m[1]); t += signedNum(m[2]); }
+                const h = s.match(/\bhas (.+)$/i);
+                if (h) kws.push(...parseKeywordList(h[1]));
+            });
+            const res = (p || t || kws.length) ? { p, t, kws } : null;
+            attachBonusCache.set(text, res);
+            return res;
+        };
+        // Statische „… creatures you control get +X/+Y [and have …]“ / „… creatures you control have …“ eines Permanents
+        // → [{ other, words, p, t, kws }]. Nur unbedingte Sätze (kein „until end of turn“, „for each“, „as long as“ …).
+        const anthemCache = new Map();
+        const singular = (w) => /ves$/.test(w) ? w.replace(/ves$/, 'f') : /ies$/.test(w) ? w.replace(/ies$/, 'y') : /(ss|sh|ch|x)es$/.test(w) ? w.replace(/es$/, '') : /s$/.test(w) ? w.slice(0, -1) : w;
+        const anthemsOf = (src) => {
+            const text = hintText(src);
+            if (anthemCache.has(text)) return anthemCache.get(text);
+            const out = [];
+            hintSentences(src).forEach(raw => {
+                const s = raw.replace(/^[A-Za-z][A-Za-z' ]*\s+[—–-]\s+/, '').replace(/\.$/, '');
+                if (/until end of turn|\bfor each\b|\bas long as\b|\bif\b|\bwhere x\b|\bunless\b|\bduring\b/i.test(s)) return;
+                const m = s.match(/^(other )?((?:[a-z\-]+ )*?)(creatures|[a-z\-]+s) you control (?:get ([+\-−]\d+)\/([+\-−]\d+)(?: and (?:have|gain) (.+))?|(?:have|gain) (.+))$/i);
+                if (!m) return;
+                const words = [...(m[2] || '').trim().split(/\s+/).filter(Boolean), m[3].toLowerCase() === 'creatures' ? 'creature' : singular(m[3].toLowerCase())];
+                const kws = parseKeywordList(m[6] || m[7] || '');
+                const p = m[4] ? signedNum(m[4]) : 0, t = m[5] ? signedNum(m[5]) : 0;
+                if (!p && !t && !kws.length) return;
+                out.push({ other: !!m[1], words: words.map(w => w.toLowerCase()), p, t, kws });
+            });
+            anthemCache.set(text, out);
+            return out;
+        };
+        const COLOR_OF_WORD = { white: 'W', blue: 'U', black: 'B', red: 'R', green: 'G' };
+        // Passt ein Wort einer Filterangabe („Elf“, „white“, „nontoken“, „creature“ …) auf `target`? null = unbekannt
+        const filterWordOk = (w, target) => {
+            const tl = curTypeLine(target) || (target?.isToken ? 'Creature' : '');
+            if (w === 'creature') return isCreatureLike(target);
+            if (w === 'nontoken') return !target.isToken;
+            if (w === 'token') return !!target.isToken;
+            if (['legendary', 'artifact', 'enchantment', 'land', 'snow'].includes(w)) return new RegExp(`\\b${w}\\b`, 'i').test(tl);
+            if (w === 'noncreature') return !isCreatureLike(target);
+            if (COLOR_OF_WORD[w]) { const cs = Array.isArray(target.colors) && target.colors.length ? target.colors : spellColorsOf(target); return cs.includes(COLOR_OF_WORD[w]); }
+            if (['attacking', 'blocking', 'tapped', 'untapped', 'equipped', 'enchanted', 'modified'].includes(w)) return null;
+            // Kreaturentyp (Untertyp der Typzeile; bei Token auch der Name)
+            const sub = (tl.split(/[—–-]/)[1] || '') + ' ' + (target.isToken ? (target.name || '') : '');
+            return new RegExp(`\\b${singular(w)}s?\\b`, 'i').test(sub);
+        };
+        // Effektive Werte und Schlüsselwörter einer Karte. ctrlCards = alle Permanents ihres Beherrschers (für Anthems).
+        // Zwischenspeicher je Kartenobjekt: gleiche Karte, gleicher Zug und dieselben (===) Permanents des Beherrschers →
+        // gleiches Ergebnis (Firestore liefert bei Änderungen neue Objekte; Neuzeichnen ohne Änderung, z. B. Hover, rechnet nicht neu)
+        const statsMemo = new WeakMap();
+        const sameList = (a, b) => a === b || (a.length === b.length && a.every((x, i) => x === b[i]));
+        const statsOf = (card, ctrlCards = [], turnKey = arenaTurnKey) => {
+            if (!card || typeof card !== 'object') return statsOfRaw(card, ctrlCards, turnKey);
+            const list = ctrlCards || [];
+            const hit = statsMemo.get(card);
+            if (hit && hit.turnKey === turnKey && sameList(hit.list, list)) return hit.res;
+            const res = statsOfRaw(card, list, turnKey);
+            statsMemo.set(card, { turnKey, list: [...list], res });
+            return res;
+        };
+        const statsOfRaw = (card, ctrlCards = [], turnKey = arenaTurnKey) => {
+            const [bp, bt] = getPT(card);
+            let p = bp, t = bt;
+            const parts = [];
+            const add = (src, dp, dt) => { if (!dp && !dt) return; p += dp; t += dt; parts.push({ src, p: dp, t: dt }); };
+            const kws = new Set(ownKeywords(card));
+            const granted = {};
+            const grant = (k, src) => { if (!kws.has(k)) { kws.add(k); granted[k] = src; } };
+            const plus = counterSum(card, '+1/+1'), minus = counterSum(card, '-1/-1');
+            if (plus) add(`+1/+1-Marker ×${plus}`, plus, plus);
+            if (minus) add(`-1/-1-Marker ×${minus}`, -minus, -minus);
+            const isCre = isCreatureLike(card) || (card?.isCrewed);
+            if (isCre) {
+                (card.attachments || []).forEach(a => {
+                    const ac = a.card || a;
+                    const b = attachBonus(ac);
+                    if (!b) return;
+                    add(cardName(ac) || a.name || 'Anhang', b.p, b.t);
+                    b.kws.forEach(k => grant(k, cardName(ac) || a.name));
+                });
+                (card.auras || []).forEach(a => {
+                    const b = attachBonus({ oracle_text: String(a.ability || '') });
+                    if (!b) return;
+                    add(a.name || 'Aura', b.p, b.t);
+                    b.kws.forEach(k => grant(k, a.name));
+                });
+                (ctrlCards || []).forEach(src => {
+                    if (!src) return;
+                    anthemsOf(src).forEach(an => {
+                        if (an.other && src.instanceId === card.instanceId) return;
+                        const res = an.words.map(w => filterWordOk(w, card));
+                        if (res.some(r => r !== true)) return;
+                        add(cardName(src), an.p, an.t);
+                        an.kws.forEach(k => grant(k, cardName(src)));
+                    });
+                });
+            }
+            if (card?.ptMod && (card.ptMod.p || card.ptMod.t)) add('Manuell (dauerhaft)', Number(card.ptMod.p) || 0, Number(card.ptMod.t) || 0);
+            if (card?.ptModEot && card.ptModEot.key === turnKey && (card.ptModEot.p || card.ptModEot.t)) add('Manuell (bis Zugende)', Number(card.ptModEot.p) || 0, Number(card.ptModEot.t) || 0);
+            return { p, t, baseP: bp, baseT: bt, parts, keywords: [...kws], granted, changed: p !== bp || t !== bt };
+        };
+        const statsTitle = (s) => [`Grundwerte ${s.baseP}/${s.baseT}`, ...s.parts.map(x => `${x.p >= 0 ? '+' : ''}${x.p}/${x.t >= 0 ? '+' : ''}${x.t} ${x.src}`), ...(s.parts.length ? [`= ${s.p}/${s.t}`] : []),
+            ...(Object.keys(s.granted).length ? [`Verliehen: ${Object.entries(s.granted).map(([k, src]) => `${KW_DE[k] || k} (${src})`).join(', ')}`] : [])].join('\n');
+
+        // ── ZYKLEN (Cycling, Typecycling, Landcycling) ─────────────────────────────
+        // → [{ label: 'Cycling'|'Islandcycling'|…, cost, search: null | { kind: 'basic'|'land'|'subtype', sub } }]
+        const parseCycling = (card) => {
+            const text = String((card?.faceIndex != null ? card.oracle_text : getOracleTextForParsing(card)) || '').replace(/\([^)]*\)/g, '');
+            const out = [];
+            text.split(/\n+/).forEach(line => line.split(/,\s*(?=[a-z ]*cycling\b)/i).forEach(piece => {
+                const m = piece.trim().match(/^((?:basic )?land|[a-z]+)?cycling\s*(\{[^}]*\}(?:\s*\{[^}]*\})*|[—–-]\s*.+)$/i);
+                if (!m) return;
+                const pre = (m[1] || '').toLowerCase().trim();
+                const cost = m[2].replace(/^[—–-]\s*/, '').trim();
+                const label = pre ? `${pre.charAt(0).toUpperCase()}${pre.slice(1)}cycling` : 'Cycling';
+                let search = null;
+                if (pre === 'basic land') search = { kind: 'basic' };
+                else if (pre === 'land') search = { kind: 'land' };
+                else if (pre) search = { kind: 'subtype', sub: pre.charAt(0).toUpperCase() + pre.slice(1) };
+                out.push({ label, cost, search });
+            }));
+            return out;
+        };
+        const cycleSearchOk = (search, card) => {
+            if (!search) return false;
+            const c = frontFace(card);
+            const tl = curTypeLine(c);
+            if (search.kind === 'basic') return /\bBasic\b/i.test(tl) && /\bLand\b/i.test(tl);
+            if (search.kind === 'land') return /\bLand\b/i.test(tl);
+            return new RegExp(`\\b${search.sub}\\b`, 'i').test(tl);
+        };
+        const cycleSearchLabel = (search) => !search ? '' : search.kind === 'basic' ? 'Standardland' : search.kind === 'land' ? 'Land' : search.sub;
+
+        // „Whenever <Subjekt> …“: passt das Subjekt (aus Sicht von `watcher`) auf `target`? targetMine = gehört target mir
+        const subjMatches = (subjRaw, watcher, target, targetMine) => {
+            let s = String(subjRaw || '').toLowerCase().trim();
+            const wn = cardName(watcher).toLowerCase(), short = wn.split(',')[0].trim();
+            // „Blood Artist or another creature“, „~ or another creature you control“: eine der Alternativen genügt
+            if (/\sor\s/.test(s.replace(/\bone or more\b/g, '')) && !s.startsWith(wn + ' ') && s !== wn) return s.replace(/\bone or more\b/g, 'one-or-more').split(/\s+or\s+/).some(alt => subjMatches(alt.replace(/one-or-more/g, 'one or more'), watcher, target, targetMine));
+            if (s.startsWith(wn + ' or ')) return subjMatches(wn, watcher, target, targetMine) || subjMatches(s.slice(wn.length + 4), watcher, target, targetMine);
+            const isSelf = !!watcher && !!target && watcher.instanceId === target.instanceId;
+            if (s === wn || s === short || /^(this creature|this vehicle|this permanent|this card|it|~)$/.test(s)) return isSelf;
+            let other = false;
+            s = s.replace(/^(?:a|an|one or more|another)\s+/, (x) => { if (x.startsWith('another')) other = true; return ''; });
+            s = s.replace(/^other\s+/, () => { other = true; return ''; });
+            if (other && isSelf) return false;
+            let ctrl = null;
+            if (/ you control$/.test(s)) { ctrl = 'me'; s = s.replace(/ you control$/, ''); }
+            else if (/ (?:an opponent controls|you don't control|your opponents control)$/.test(s)) { ctrl = 'opp'; s = s.replace(/ (?:an opponent controls|you don't control|your opponents control)$/, ''); }
+            if ((ctrl === 'me' && !targetMine) || (ctrl === 'opp' && targetMine)) return false;
+            const words = s.split(/\s+/).filter(Boolean).map(w => w === 'creatures' ? 'creature' : w);
+            if (!words.length) return false;
+            if (!words.includes('creature') && !isCreatureLike(target)) return false;
+            return words.every(w => filterWordOk(w, target) === true);
+        };
+        // Nach „Whenever …, “ der Effektteil eines Auslösesatzes
+        const triggerClause = (s) => String(s || '').replace(/^.*?\b(?:whenever|when)\b[^,]*,\s*/i, '');
 
         // Manawert des gewirkten Zaubers (gewählte Seite einer doppelseitigen Karte, sonst cmc bzw. Manakosten)
         const manaCostValue = (cost) => [...String(cost || '').matchAll(/\{([^}]+)\}/g)].reduce((s, [, x]) => s + (/^\d+$/.test(x) ? Number(x) : /^[XYZ]$/i.test(x) ? 0 : 1), 0);
@@ -541,7 +789,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // sentence that contains "create" - this also catches comma-separated lists like "create a 1/1
             // white Human creature token, a 1/1 blue Merfolk creature token, and a 1/1 red Goblin creature
             // token" where only the very first item directly follows the word "create".
-            const creatureTokenRegex = /\b(a|an|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:tapped\s+)?(\d+\/\d+)\s+((?:white|blue|black|red|green|colorless)(?:\s+and\s+(?:white|blue|black|red|green|colorless))*)\s+([A-Z][a-zA-Z]*(?:\s+[A-Z][a-zA-Z]*)*?)\s+(?:artifact\s+|enchantment\s+)?creature\s+tokens?(?:\s+named\s+[A-Z][a-zA-Z]*)?(?:\s+with\s+((?:[a-z]+[, ]*){1,4}?)(?=\.|,|\(|"|;|\s+(?:and|then|before|that|until|unless)\b|$))?/gi;
+            const creatureTokenRegex = /\b(a|an|one|two|three|four|five|six|seven|eight|nine|ten|x|\d+)\s+(?:tapped\s+)?(\d+\/\d+|x\/x)\s+((?:white|blue|black|red|green|colorless)(?:\s+and\s+(?:white|blue|black|red|green|colorless))*)\s+([A-Z][a-zA-Z]*(?:\s+[A-Z][a-zA-Z]*)*?)\s+(?:artifact\s+|enchantment\s+)?creature\s+tokens?(?:\s+named\s+[A-Z][a-zA-Z]*)?(?:\s+with\s+((?:[a-z]+[, ]*){1,4}?)(?=\.|,|\(|"|;|\s+(?:and|then|before|that|until|unless)\b|$))?/gi;
             let m;
             while ((m = creatureTokenRegex.exec(text)) !== null) {
                 // Only count this as a token-creation effect if "create" appears somewhere earlier in the
@@ -550,36 +798,59 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const precedingText = text.slice(sentenceStart, m.index);
                 if (!/\bcreates?\b/i.test(precedingText) && !/^create\b/i.test(text.slice(m.index))) continue;
 
-                const qty = WORD_TO_NUMBER[m[1].toLowerCase()] || 1;
-                const stats = m[2];
+                const qty = /^\d+$/.test(m[1]) ? Number(m[1]) : (WORD_TO_NUMBER[m[1].toLowerCase()] || 1);
+                const stats = m[2].toUpperCase() === 'X/X' ? 'X/X' : m[2];
                 const colorWords = m[3].toLowerCase().split(/\s+and\s+/).map(w => w.trim());
                 const colors = colorWords.map(w => COLOR_WORDS[w]).filter(Boolean);
                 const typeLine = m[4].trim();
                 const abilityText = m[5] ? m[5].trim().replace(/\s+/g, ' ') : null;
+                // Schlüsselwörter: „… token(s) with flying and vigilance“ bis Satzende bzw. bis zum nächsten Token derselben Aufzählung
+                const rest = text.slice(m.index + 1);
+                const cut = [rest.search(/[.\n]/), rest.search(/,\s+(?:and\s+)?(?:a|an|one|two|three|four|five|x|\d+)\s+(?:tapped\s+)?\d+\/\d+/i)].filter(i => i >= 0);
+                const phrase = text.slice(m.index, m.index + 1 + (cut.length ? Math.min(...cut) : rest.length));
+                const w = phrase.match(/\btokens?\b[^"]*?\bwith\b(.*)$/i);
+                const keywords = w ? parseKeywordList(w[1]) : [];
+                const kind = /\bartifact\s+creature\b/i.test(m[0]) ? 'Artifact Creature' : /\benchantment\s+creature\b/i.test(m[0]) ? 'Enchantment Creature' : 'Creature';
                 addToken({
                     name: typeLine,
                     stats,
                     colors: colors.length ? colors : ['C'],
                     quantity: qty,
-                    ability: abilityText
+                    ability: abilityText,
+                    keywords,
+                    kind,
+                    xQty: m[1].toLowerCase() === 'x' || undefined,
                 });
             }
 
             // Pattern 2: named non-creature artifact tokens, e.g. "create a Treasure token", "create three Clue tokens"
             NAMED_ARTIFACT_TOKENS.forEach(tokenName => {
-                const re = new RegExp(`create\\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten)\\s+(?:tapped\\s+)?${tokenName}\\s+tokens?`, 'gi');
+                const re = new RegExp(`create\\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|x|\\d+)\\s+(?:tapped\\s+)?${tokenName}\\s+tokens?`, 'gi');
                 let nm;
                 while ((nm = re.exec(text)) !== null) {
-                    const qty = WORD_TO_NUMBER[nm[1].toLowerCase()] || 1;
+                    const qty = /^\d+$/.test(nm[1]) ? Number(nm[1]) : (WORD_TO_NUMBER[nm[1].toLowerCase()] || 1);
                     addToken({
                         name: tokenName,
                         stats: null,
                         colors: ['C'],
                         quantity: qty,
-                        ability: null
+                        ability: NAMED_TOKEN_TEXT[tokenName] || null,
+                        kind: 'Artifact',
                     });
                 }
             });
+
+            // Pattern 2b: sonstige Nichtkreatur-Token mit Farbe und Typ: „create a colorless Equipment artifact token …“,
+            // „a white Aura enchantment token“ (benannte Token wie oben werden über den Schlüssel zusammengefasst).
+            const nonCreatureRegex = /\b(a|an|one|two|three|four|five|x|\d+)\s+(?:tapped\s+)?((?:white|blue|black|red|green|colorless)(?:\s+and\s+(?:white|blue|black|red|green|colorless))*)\s+([A-Z][a-zA-Z]*(?:\s+[A-Z][a-zA-Z]*)*?)\s+(artifact|enchantment)\s+tokens?\b/gi;
+            let nc;
+            while ((nc = nonCreatureRegex.exec(text)) !== null) {
+                const sentenceStart = text.lastIndexOf('.', nc.index) + 1;
+                if (!/\bcreates?\b/i.test(text.slice(sentenceStart, nc.index))) continue;
+                const colors = nc[2].toLowerCase().split(/\s+and\s+/).map(w => COLOR_WORDS[w.trim()]).filter(Boolean);
+                const nm = nc[3].trim();
+                addToken({ name: nm, stats: null, colors: colors.length ? colors : ['C'], quantity: /^\d+$/.test(nc[1]) ? Number(nc[1]) : (WORD_TO_NUMBER[nc[1].toLowerCase()] || 1), ability: NAMED_TOKEN_TEXT[nm] || null, kind: nc[4].toLowerCase() === 'artifact' ? 'Artifact' : 'Enchantment' });
+            }
 
             // Pattern 3: the 7 predefined Role tokens, e.g. "create a Royal Role token", "create a Cursed
             // Role token attached to that creature". These are Aura enchantment tokens (not creature tokens),
@@ -604,6 +875,18 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
 
             return found;
         };
+
+        // Vorlagen für „Token erstellen…“ einer Karte: erkannte Token aus dem Regeltext, sonst Name/Farben/Werte der Karte
+        const tokenPresetsFor = (card) => {
+            const src = cardName(card) || card?.name || 'Karte';
+            const parsed = parseTokensFromOracleText(card).filter(t => !t.isAura);
+            if (parsed.length) return parsed.map(t => ({ name: t.name, stats: t.stats || '', colors: (t.colors || []).filter(c => 'WUBRG'.includes(c)), quantity: t.quantity || 1, keywords: t.keywords || [], ability: t.ability || null, kind: t.kind || null, xQty: !!t.xQty, source: src }));
+            const cre = isCreatureLike(card) && hasPTData(card);
+            const [p, t] = getPT(card);
+            const colors = (Array.isArray(card?.colors) && card.colors.length ? card.colors : spellColorsOf(card)).filter(c => 'WUBRG'.includes(c));
+            return [{ name: src, stats: cre ? `${p}/${t}` : '', colors, quantity: 1, keywords: ownKeywords(card), ability: null, kind: null, source: src, fallback: true }];
+        };
+        const presetLabel = (t) => `${t.quantity > 1 ? `${t.quantity}× ` : t.xQty ? 'X× ' : ''}${t.stats ? `${t.stats} ` : ''}${t.name}${t.keywords?.length ? ` (${t.keywords.map(k => KW_DE[k] || k).join(', ')})` : ''}`;
 
         const CardImage = ({ src, alt, className, style, onClick, onContextMenu, onMouseEnter, onMouseLeave, isBack = false }) => {
             const imageSrc = isBack ? null : src;
@@ -685,7 +968,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                 onClick={() => onToggleBottomSelection(card.instanceId)}
                                                 onMouseEnter={() => onHoverCard?.(card.image_url)}
                                                 onMouseLeave={() => onLeaveCard?.()}
-                                                className={`w-24 rounded shadow-lg cursor-pointer transition-all ${selected ? 'border-4 border-red-500 -translate-y-2 opacity-50' : 'border border-gray-600'}`}
+                                                className={`w-24 rounded shadow-lg cursor-pointer transition-all border-solid ${selected ? 'border-4 border-red-500 -translate-y-2 opacity-50' : 'border border-gray-600'}`}
                                             />
                                         );
                                     })}
@@ -1078,7 +1361,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                         <img
                                             src={card.image_url}
                                             alt={card.name}
-                                            className={`w-24 rounded shadow-lg transition-all ${isSelected ? 'border-4 border-red-500 -translate-y-2 opacity-60' : 'border border-gray-600 hover:border-red-400'}`}
+                                            className={`w-24 rounded shadow-lg transition-all border-solid ${isSelected ? 'border-4 border-red-500 -translate-y-2 opacity-60' : 'border border-gray-600 hover:border-red-400'}`}
                                         />
                                         {isSelected && <div className="absolute inset-0 flex items-center justify-center pointer-events-none"><span className="text-red-400 text-2xl font-black">✕</span></div>}
                                     </div>
@@ -1184,6 +1467,52 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             );
         };
 
+        // Bibliothek durchsuchen („Karten aus dem Deck holen“), oberste X ansehen, Typecycling-Suche. Die Liste kommt live aus
+        // der Bibliothek; jede Aktion wirkt sofort (Transaktion), „Danach mischen“ beim Schließen.
+        const LIB_ACTIONS = [
+            ['hand', 'Auf die Hand', 'bg-blue-600 hover:bg-blue-500'], ['graveyard', 'In den Friedhof', 'bg-gray-600 hover:bg-gray-500'],
+            ['exile', 'Ins Exil', 'bg-gray-700 hover:bg-gray-600'], ['battlefield', 'Aufs Spielfeld', 'bg-green-700 hover:bg-green-600'],
+            ['top', 'Oben auf die Bibliothek', 'bg-yellow-700 hover:bg-yellow-600'], ['bottom', 'Unter die Bibliothek', 'bg-yellow-800 hover:bg-yellow-700'],
+        ];
+        const LibraryModal = ({ view, library, onAction, onClose, onHover, onShuffleChange }) => {
+            const [q, setQ] = useState('');
+            const shuffle = !!view.shuffle;
+            const base = view.mode === 'top' ? library.filter(c => (view.ids || []).includes(c.instanceId))
+                : view.mode === 'tutor' ? library.filter(c => cycleSearchOk(view.filter, c)) : library;
+            const needle = q.trim().toLowerCase();
+            const cards = needle ? base.filter(c => `${cardName(c)} ${c.name || ''} ${curTypeLine(frontFace(c))}`.toLowerCase().includes(needle)) : base;
+            const acts = LIB_ACTIONS.filter(([k]) => !view.allowed || view.allowed.includes(k));
+            const btn = 'w-[92%] px-1 py-0.5 rounded text-[10px] font-bold text-white border-0 cursor-pointer leading-tight';
+            return (
+                <Modal isOpen={true} onClose={() => onClose(shuffle)} title={`${view.title} (${base.length})`}>
+                    <div data-testid="lib-modal" data-mode={view.mode} className="flex flex-col gap-3">
+                        <div className="flex flex-wrap items-center gap-3">
+                            <input data-testid="lib-search" autoFocus value={q} onChange={e => setQ(e.target.value)} placeholder="Suchen: Name oder Typ (z. B. Island, Kreatur …)"
+                                className="flex-1 min-w-[220px] bg-gray-900 text-yellow-100 border-solid border border-yellow-700/60 rounded px-3 py-1.5 text-sm" />
+                            <label className="flex items-center gap-1.5 text-sm text-gray-300 cursor-pointer select-none">
+                                <input data-testid="lib-shuffle" type="checkbox" checked={shuffle} onChange={e => onShuffleChange(e.target.checked)} /> Danach mischen
+                            </label>
+                            <button data-testid="lib-done" onClick={() => onClose(shuffle)} className="bg-yellow-600 hover:bg-yellow-500 text-gray-950 font-bold text-sm px-4 py-1.5 rounded border-0 cursor-pointer">{shuffle ? 'Fertig & mischen' : 'Fertig'}</button>
+                        </div>
+                        {view.mode === 'tutor' && <p className="text-xs text-gray-400 m-0">Nur passende Karten ({cycleSearchLabel(view.filter)}). Die gewählte Karte wird vorgezeigt und kommt auf die Hand.</p>}
+                        <div className="grid grid-cols-5 gap-3">
+                            {cards.map(card => (
+                                <div key={card.instanceId} className="relative group" data-card-name={cardName(card)} data-testid="lib-card"
+                                    onMouseEnter={() => onHover(previewOf(card))} onMouseLeave={() => onHover(null)}>
+                                    <img src={card.image_url} alt={cardName(card)} className="w-full rounded-lg shadow-lg" style={{ minHeight: 60, background: '#1f2937' }} />
+                                    {!card.image_url && <div className="absolute inset-x-0 top-2 text-center text-[11px] text-gray-300 px-1">{cardName(card)}</div>}
+                                    <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 touch-show flex flex-col items-center justify-center gap-0.5 transition-opacity rounded-lg">
+                                        {acts.map(([k, label, cls]) => <button key={k} onClick={() => { onHover(null); onAction(card, k); }} className={`${btn} ${cls}`}>{label}</button>)}
+                                    </div>
+                                </div>
+                            ))}
+                            {cards.length === 0 && <p className="col-span-5 text-gray-400 text-center py-6 m-0">{view.mode === 'tutor' ? 'Keine passende Karte in der Bibliothek.' : 'Keine Karten'}</p>}
+                        </div>
+                    </div>
+                </Modal>
+            );
+        };
+
         const StartGameModal = ({ pregameAnswers, getPlayerName, onDismiss }) => (
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/85 backdrop-blur-sm p-4">
                 <div className="bg-gray-800 border-2 border-green-500/60 rounded-xl shadow-2xl w-full max-w-md p-6 flex flex-col items-center gap-4">
@@ -1207,37 +1536,63 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             </div>
         );
         
-        const TokenModal = ({ isOpen, onClose, onCreate, seatedPlayers, getPlayerName, myUid }) => {
+        // Typzeile, Regeltext und Schlüsselwörter eines neuen Tokens aus seiner Beschreibung (tokenSpec)
+        const tokenFields = ({ name, stats, ability, keywords, kind }) => {
+            const k = kind || (stats ? 'Creature' : 'Artifact');
+            const kws = [...new Set([...(keywords || []).map(kwKeyOf).filter(Boolean), ...(stats && ability ? parseKeywordList(ability) : [])])];
+            const kwLine = kws.map(x => x.charAt(0).toUpperCase() + x.slice(1)).join(', ');
+            const kwOnly = !!ability && String(ability).split(/,|\band\b/).map(x => x.trim()).filter(Boolean).every(x => kwKeyOf(x));
+            const text = [kwLine, ability && !kwOnly ? ability : ''].filter(Boolean).join('\n');
+            return { type_line: `Token ${k} — ${name}`, oracle_text: text, keywords: kws };
+        };
+        // Token erstellen: frei oder vorbefüllt (preset aus dem Regeltext einer Karte, siehe tokenPresetsFor).
+        const TokenModal = ({ isOpen, onClose, onCreate, seatedPlayers, getPlayerName, myUid, preset = null }) => {
             const [name, setName] = useState('Spirit');
             const [stats, setStats] = useState('1/1');
             const [quantity, setQuantity] = useState(1);
             const [colors, setColors] = useState(['W']);
+            const [keywords, setKeywords] = useState([]);
             const [targetPlayerId, setTargetPlayerId] = useState(myUid);
-            // Beim Öffnen wieder für dich selbst und 1 Stück – sonst landet ein Token versehentlich beim Gegner
-            useEffect(() => { if (isOpen) { setTargetPlayerId(myUid); setQuantity(1) } }, [isOpen, myUid]);
+            // Beim Öffnen wieder für dich selbst und 1 Stück – sonst landet ein Token versehentlich beim Gegner.
+            // Mit Vorlage: Name, Werte, Farben, Anzahl und Schlüsselwörter aus der Vorlage.
+            useEffect(() => {
+                if (!isOpen) return;
+                setTargetPlayerId(myUid);
+                if (preset) {
+                    setName(preset.name || 'Token'); setStats(preset.stats || ''); setQuantity(preset.quantity || 1);
+                    setColors((preset.colors || []).filter(c => 'WUBRG'.includes(c))); setKeywords(preset.keywords || []);
+                } else { setName('Spirit'); setStats('1/1'); setQuantity(1); setColors(['W']); setKeywords([]); }
+            }, [isOpen, myUid, preset]);
 
             const toggleColor = (c) => {
                 setColors(prev => 
                     prev.includes(c) ? prev.filter(col => col !== c) : [...prev, c]
                 );
             };
+            const toggleKw = (k) => setKeywords(prev => prev.includes(k) ? prev.filter(x => x !== k) : [...prev, k]);
 
             const handleSubmit = () => {
+                const same = preset && name === preset.name;
                 onCreate(targetPlayerId, {
                     name,
                     stats,
                     quantity: parseInt(quantity, 10) || 1,
-                    colors
+                    colors,
+                    keywords,
+                    ability: same ? (preset.ability || null) : null,
+                    kind: same ? (preset.kind || null) : null,
                 });
                 onClose();
             };
 
             if (!isOpen) return null;
             const seats = seatedPlayers && seatedPlayers.length > 0 ? seatedPlayers : [myUid];
+            const KW_OFFER = ['flying', 'vigilance', 'trample', 'haste', 'deathtouch', 'lifelink', 'first strike', 'double strike', 'menace', 'reach', 'hexproof', 'indestructible', 'defender', 'ward'];
 
             return (
                 <Modal isOpen={isOpen} onClose={onClose} title="Token erstellen">
-                    <div className="flex flex-col gap-4">
+                    <div className="flex flex-col gap-4" data-testid="token-modal">
+                        {preset?.source && <p className="text-xs text-gray-400 m-0">Vorlage aus <b className="text-yellow-300">{preset.source}</b>{preset.xQty ? ' – Anzahl X bitte anpassen' : ''}</p>}
                         {seats.length > 1 && (
                             <div>
                                 <label className="block text-sm font-medium text-gray-300 mb-1">Token für</label>
@@ -1250,17 +1605,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         )}
                         <div>
                             <label className="block text-sm font-medium text-gray-300 mb-1">Token-Name</label>
-                            <input type="text" value={name} onChange={e => setName(e.target.value)} className="bg-gray-700 border border-gray-600 p-2 rounded w-full text-white" />
+                            <input data-testid="token-name" type="text" value={name} onChange={e => setName(e.target.value)} className="bg-gray-700 border border-gray-600 p-2 rounded w-full text-white" />
                         </div>
                         
                         <div className="grid grid-cols-2 gap-4">
                             <div>
                                 <label className="block text-sm font-medium text-gray-300 mb-1">Stärke/Widerstand</label>
-                                <input type="text" value={stats} onChange={e => setStats(e.target.value)} className="bg-gray-700 border border-gray-600 p-2 rounded w-full text-white" placeholder="z. B. 1/1" />
+                                <input data-testid="token-stats" type="text" value={stats} onChange={e => setStats(e.target.value)} className="bg-gray-700 border border-gray-600 p-2 rounded w-full text-white" placeholder="leer = Artefakt (z. B. Treasure)" />
                             </div>
                             <div>
                                 <label className="block text-sm font-medium text-gray-300 mb-1">Anzahl</label>
-                                <input type="number" value={quantity} onChange={e => setQuantity(e.target.value)} min="1" className="bg-gray-700 border border-gray-600 p-2 rounded w-full text-white" />
+                                <input data-testid="token-qty" type="number" value={quantity} onChange={e => setQuantity(e.target.value)} min="1" className="bg-gray-700 border border-gray-600 p-2 rounded w-full text-white" />
                             </div>
                         </div>
 
@@ -1277,10 +1632,21 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                             c === 'B' ? 'bg-mtg-b text-white' : 
                                             c === 'R' ? 'bg-mtg-r text-white' : 
                                             'bg-mtg-g text-white'
-                                        } ${colors.includes(c) ? 'ring-2 ring-yellow-400' : 'opacity-50'}`}
+                                        } ${colors.includes(c) ? '' : 'opacity-50'}`}
+                                        style={colors.includes(c) ? { boxShadow: '0 0 0 2px #dcbd76' } : undefined}
                                     >
                                         {c}
                                     </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        <div>
+                            <label className="block text-sm font-medium text-gray-300 mb-1">Schlüsselwörter</label>
+                            <div className="flex flex-wrap gap-1">
+                                {KW_OFFER.map(k => (
+                                    <button key={k} type="button" data-testid="token-kw" data-kw={k} aria-pressed={keywords.includes(k)} onClick={() => toggleKw(k)}
+                                        className={`text-xs font-bold px-2 py-1 rounded border-solid border ${keywords.includes(k) ? 'bg-yellow-600 text-gray-950 border-yellow-400' : 'bg-gray-800 text-gray-300 border-gray-600 hover:bg-gray-700'}`}>{KW_DE[k]}</button>
                                 ))}
                             </div>
                         </div>
@@ -1433,9 +1799,11 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
         // (not free x/y positioning) since each tile only gets a fraction of the screen.
         // Karte in einer Gegner-Kachel (3–4 Spieler): Bild, effektive Stärke/Widerstand und Marker wie auf dem großen
         // Spielfeld; während einer Aura-Zielwahl golden markiert und anklickbar.
-        const TileCard = ({ card, sizeClass, onHoverCard, auraValid, onAuraPick, zone }) => {
-            const [p, t] = effectivePT(card);
-            const showPT = isCreatureLike(card) && hasPTData(card);
+        const ptColor = (s) => s.p > s.baseP || s.t > s.baseT ? (s.p < s.baseP || s.t < s.baseT ? '#fde68a' : '#86efac') : (s.p < s.baseP || s.t < s.baseT ? '#fca5a5' : 'white');
+        const TileCard = ({ card, sizeClass, onHoverCard, auraValid, onAuraPick, zone, ctrl = [] }) => {
+            const st = statsOf(card, ctrl);
+            const { p, t } = st;
+            const showPT = (isCreatureLike(card) || card.isCrewed) && hasPTData(card);
             const counters = (card.counters || []).filter(c => c && c.count);
             return (
                 <div className="relative flex-shrink-0" data-aura-target={auraValid ? '1' : undefined} data-tile-card={card.instanceId}
@@ -1443,7 +1811,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     <CardImage src={card.image_url} className={`${sizeClass} card-shadow ${card.isTapped ? 'tapped' : 'untapped'}`}
                         onMouseEnter={(e) => { e.stopPropagation(); onHoverCard(card.image_url); }}
                         onMouseLeave={() => onHoverCard(null)} />
-                    {showPT && <span data-testid="tile-pt" style={{ position: 'absolute', right: 1, bottom: 1, background: t <= 0 ? '#7f1d1d' : 'rgba(0,0,0,0.85)', color: 'white', fontSize: 9, fontWeight: 'bold', lineHeight: 1.2, padding: '0 3px', borderRadius: 3, pointerEvents: 'none' }}>{p}/{t}</span>}
+                    {showPT && <span data-testid="tile-pt" title={`${statsTitle(st)}${st.keywords.length ? `\n${st.keywords.map(k => KW_DE[k] || k).join(', ')}` : ''}`} style={{ position: 'absolute', right: 1, bottom: 1, background: t <= 0 ? '#7f1d1d' : 'rgba(0,0,0,0.85)', color: ptColor(st), fontSize: 9, fontWeight: 'bold', lineHeight: 1.2, padding: '0 3px', borderRadius: 3 }}>{p}/{t}</span>}
+                    {showPT && st.keywords.length > 0 && sizeClass.includes('w-20') && (
+                        <div data-testid="tile-kws" style={{ position: 'absolute', left: 1, bottom: 1, display: 'flex', flexWrap: 'wrap', gap: 1, maxWidth: '62%', pointerEvents: 'none' }}>
+                            {st.keywords.map(k => <span key={k} style={{ background: 'rgba(13,12,10,0.9)', border: `1px solid ${st.granted[k] ? '#86efac' : 'rgba(212,180,106,0.7)'}`, color: '#f1e6c8', fontSize: 7, fontWeight: 'bold', lineHeight: 1.1, padding: '0 2px', borderRadius: 2 }}>{KW_SHORT[k] || k}</span>)}
+                        </div>
+                    )}
                     {counters.length > 0 && (
                         <div data-testid="tile-counters" style={{ position: 'absolute', left: 1, top: 1, display: 'flex', flexDirection: 'column', gap: 1, pointerEvents: 'none' }}>
                             {counters.map((c, i) => <span key={`${c.type}-${i}`} title={`${c.type}: ${c.count}`} style={{ background: 'rgba(30,27,75,0.92)', border: '1px solid #a5b4fc', color: '#e0e7ff', fontSize: 8, fontWeight: 'bold', lineHeight: 1.1, padding: '0 2px', borderRadius: 3, whiteSpace: 'nowrap' }}>{c.type}{c.count > 1 || /\d/.test(c.type) ? ` ×${c.count}` : ''}</span>)}
@@ -1519,7 +1892,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             <div className="flex flex-nowrap overflow-hidden">
                                 {(() => { const cr = [...(state.battlefieldUpper || []), ...(state.battlefieldLower || [])].filter(c => getCardZoneType(c) === 'creature'); return cr.map((card, i) => (
                                     <div key={card.instanceId} className="relative" style={{ flex: i === cr.length - 1 ? '0 0 auto' : '0 1 auto', minWidth: 8, paddingRight: 2 }}>
-                                        <TileCard card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} />
+                                        <TileCard card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} ctrl={battlefieldCards} />
                                     </div>
                                 )); })()}
                             </div>
@@ -1530,7 +1903,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 <div className="text-[7px] text-yellow-400/40 font-bold uppercase">Länder</div>
                                 <div className="flex flex-wrap gap-0.5">
                                     {[...(state.battlefieldUpper || []), ...(state.battlefieldLower || [])].filter(c => getCardZoneType(c) === 'land').map(card => (
-                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} />
+                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} ctrl={battlefieldCards} />
                                     ))}
                                 </div>
                             </div>
@@ -1538,7 +1911,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 <div className="text-[7px] text-red-300/40 font-bold uppercase">PW</div>
                                 <div className="flex flex-wrap gap-0.5">
                                     {[...(state.battlefieldUpper || []), ...(state.battlefieldLower || [])].filter(c => getCardZoneType(c) === 'planeswalker').map(card => (
-                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} />
+                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} ctrl={battlefieldCards} />
                                     ))}
                                 </div>
                             </div>
@@ -1549,7 +1922,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 <div className="text-[7px] text-purple-400/40 font-bold uppercase">Verzaubern</div>
                                 <div className="flex flex-wrap gap-0.5">
                                     {[...(state.battlefieldUpper || []), ...(state.battlefieldLower || [])].filter(c => getCardZoneType(c) === 'enchantment').map(card => (
-                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} />
+                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} ctrl={battlefieldCards} />
                                     ))}
                                 </div>
                             </div>
@@ -1557,7 +1930,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 <div className="text-[7px] text-orange-400/40 font-bold uppercase">Artefakte</div>
                                 <div className="flex flex-wrap gap-0.5">
                                     {[...(state.battlefieldUpper || []), ...(state.battlefieldLower || [])].filter(c => getCardZoneType(c) === 'artifact').map(card => (
-                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} />
+                                        <TileCard key={card.instanceId} card={card} sizeClass={cardSizeClass} onHoverCard={onHoverCard} auraValid={!!auraValidFor?.(card)} onAuraPick={onAuraPick} zone={zoneOf(card)} ctrl={battlefieldCards} />
                                     ))}
                                 </div>
                             </div>
@@ -1834,7 +2207,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         <div style={{ color:'#fbbf24', fontWeight:'bold', marginBottom:6, fontSize:14 }}>🛡️ Blocker erklären</div>
                         <div style={{ color:'#9ca3af', fontSize:11, marginBottom:10 }}>
                             {pendingBlocker
-                                ? `"${pendingBlocker.name}" selected — click an attacker to block it`
+                                ? `„${pendingBlocker.name}“ gewählt – jetzt einen Angreifer anklicken`
                                 : 'Klicke eine deiner Kreaturen als Blocker an, dann den Angreifer'}
                         </div>
                         {/* My creatures — only valid blockers are clickable */}
@@ -1844,7 +2217,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 {myCreatures.filter(c => !c.isTapped).map(c => {
                                     const isSelected = pendingBlocker?.instanceId === c.instanceId;
                                     return (
-                                        <div key={c.instanceId}
+                                        <div key={c.instanceId} data-testid="block-mine" data-id={c.instanceId}
                                             onClick={() => onToggleBlocker(c)}
                                             style={{ cursor:'pointer', padding:2, borderRadius:4, border: isSelected ? '2px solid #facc15' : '1px solid #374151', opacity:1, transition:'all 0.15s' }}
                                         >
@@ -1867,11 +2240,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 const needsFlying = hasFlying(atk);
                                 const canBeBlocked = !pendingBlocker || canLegallyBlock(atk, pendingBlocker);
                                 return (
-                                    <div key={atk.instanceId}
+                                    <div key={atk.instanceId} data-testid="block-atk" data-id={atk.instanceId}
+                                        title={pendingBlocker && !canBeBlocked ? `${pendingBlocker.name} kann nicht blocken: ${atk.name} hat Fliegend` : needsTwo ? 'Bedrohlich: braucht mindestens 2 Blocker' : undefined}
                                         onClick={() => {
                                             if (!pendingBlocker) return;
                                             if (!canLegallyBlock(atk, pendingBlocker)) {
-                                                toast(`❌ ${pendingBlocker.name} can't block ${atk.name} (${hasFlying(atk) ? 'Flying' : 'restriction'})`, 'red');
+                                                toast(`❌ ${pendingBlocker.name} kann ${atk.name} nicht blocken (${hasFlying(atk) ? 'Fliegend – nur mit Fliegend/Reichweite' : 'Einschränkung'})`, 'red');
                                                 return;
                                             }
                                             onAssignBlock(pendingBlocker, atk);
@@ -1907,8 +2281,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const pairs = (attackers||[]).map(atk => {
                     const blocker = (blockerMap || {})[atk.instanceId];
                     const [atkP] = livePT(atk);
-                    const hasTrample = atk.oracle_text?.toLowerCase().includes('trample');
-                    const hasDeathtouch = atk.oracle_text?.toLowerCase().includes('deathtouch');
+                    const hasTrample = kw(atk, 'trample');
+                    const hasDeathtouch = kw(atk, 'deathtouch');
                     const assigned = damageAssign[atk.instanceId] || {};
                     const totalAssigned = Object.values(assigned).reduce((s, n) => s + n, 0);
                     const remainingDmg = atkP - totalAssigned;
@@ -1933,8 +2307,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     if (!p.blocker) return true; // unblocked — no assignment needed
                     const [, blkT] = livePT(p.blocker);
                     if (p.hasTrample) {
-                        // With trample, only need to assign at least min(blkT, atkP) — rest tramples through
-                        return p.totalAssigned >= Math.min(blkT, p.atkP);
+                        // With trample, only need to assign lethal (deathtouch: 1) — rest tramples through
+                        return p.totalAssigned >= Math.min(p.hasDeathtouch ? 1 : Math.max(0, blkT), p.atkP);
                     }
                     return p.totalAssigned === p.atkP;
                 });
@@ -1947,7 +2321,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             </div>
                             <div style={{ color:'#6b7280', fontSize:12, marginBottom:16 }}>
                                 {hasAnyFirstStrike && damageStep === 0
-                                    ? 'First/Double Strike creatures deal damage first.'
+                                    ? 'Zuerst teilen Kreaturen mit Erst- oder Doppelschlag Schaden aus.'
                                     : 'Verteile die Stärke jedes Angreifers auf seine Blocker. Trampel-Überschuss trifft den verteidigenden Spieler.'}
                             </div>
 
@@ -1956,7 +2330,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                     const [, atkT] = livePT(atk);
                                     const [blkP, blkT] = blocker ? livePT(blocker) : [0,0];
                                     const blockerDies = blocker && (hasDeathtouch ? (assigned[blocker?.instanceId]||0) >= 1 : (assigned[blocker?.instanceId]||0) >= blkT);
-                                    const attackerDies = blocker && blkP >= atkT;
+                                    const attackerDies = blocker && (kw(blocker, 'deathtouch') ? blkP >= 1 : blkP >= atkT) && !kw(atk, 'indestructible');
                                     const trampleExcess = hasTrample && blocker ? Math.max(0, atkP - (assigned[blocker?.instanceId]||0)) : 0;
 
                                     return (
@@ -1987,9 +2361,9 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                         {/* Damage input */}
                                                         <div style={{ display:'flex', alignItems:'center', gap:8 }}>
                                                             <div style={{ color:'#9ca3af', fontSize:11 }}>Schaden zuweisen:</div>
-                                                            <input type="number" min={hasDeathtouch ? 1 : blkT} max={atkP}
+                                                            <input type="number" min={hasTrample ? Math.min(atkP, hasDeathtouch ? 1 : Math.max(0, blkT)) : 0} max={atkP}
                                                                 value={assigned[blocker.instanceId] !== undefined ? assigned[blocker.instanceId] : ''}
-                                                                placeholder={hasTrample ? `min ${blkT}` : `${atkP}`}
+                                                                placeholder={hasTrample ? `min ${Math.min(atkP, hasDeathtouch ? 1 : Math.max(0, blkT))}` : `${atkP}`}
                                                                 onChange={e => {
                                                                     const val = Math.min(atkP, Math.max(0, parseInt(e.target.value)||0));
                                                                     setDamageAssign(d => ({ ...d, [atk.instanceId]: { ...d[atk.instanceId], [blocker.instanceId]: val } }));
@@ -2000,7 +2374,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                             {hasTrample && (assigned[blocker.instanceId]||0) >= 0 && (
                                                                 <div style={{ color:'#fb923c', fontSize:10 }}>→ {Math.max(0, atkP - (assigned[blocker.instanceId]||0))} trample</div>
                                                             )}
-                                                            <button onClick={() => setDamageAssign(d => ({ ...d, [atk.instanceId]: { [blocker.instanceId]: hasTrample ? blkT : atkP } }))}
+                                                            <button onClick={() => setDamageAssign(d => ({ ...d, [atk.instanceId]: { [blocker.instanceId]: hasTrample ? Math.min(atkP, hasDeathtouch ? 1 : Math.max(0, blkT)) : atkP } }))}
                                                                 style={{ background:'#374151', color:'#9ca3af', border:'none', borderRadius:4, padding:'2px 8px', cursor:'pointer', fontSize:10 }}>
                                                                 Auto
                                                             </button>
@@ -2028,10 +2402,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 <button onClick={onEndCombat} style={{ background:'#374151', color:'#d1d5db', border:'none', borderRadius:6, padding:'8px 16px', cursor:'pointer', fontSize:12 }}>Kampf beenden</button>
                                 <button onClick={() => {
                                     const autoAssign = {};
-                                    pairs.forEach(({ atk, blocker, atkP, hasTrample }) => {
+                                    pairs.forEach(({ atk, blocker, atkP, hasTrample, hasDeathtouch }) => {
                                         if (!blocker) return;
                                         const [, blkT] = livePT(blocker);
-                                        autoAssign[atk.instanceId] = { [blocker.instanceId]: hasTrample ? blkT : atkP };
+                                        autoAssign[atk.instanceId] = { [blocker.instanceId]: hasTrample ? Math.min(atkP, hasDeathtouch ? 1 : Math.max(0, blkT)) : atkP };
                                     });
                                     setDamageAssign(autoAssign);
                                 }} style={{ background:'#374151', color:'#9ca3af', border:'1px solid #4b5563', borderRadius:6, padding:'8px 16px', cursor:'pointer', fontSize:12 }}>
@@ -2210,7 +2584,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 c.instanceId !== vehicle.instanceId
             );
 
-            const totalPower = selected.reduce((s, c) => s + effectivePT(c)[0], 0);
+            const totalPower = selected.reduce((s, c) => s + statsOf(c, myBattlefield).p, 0);
             const ready = totalPower >= needed;
 
             const toggle = (c) => setSelected(prev =>
@@ -2237,10 +2611,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                             style={{ cursor:'pointer', borderRadius:6, border: isSel ? '2px solid #3b82f6' : '1px solid #374151', padding:4, background: isSel ? '#1e3a5f' : '#111827', transition:'all 0.15s', position:'relative' }}>
                                             <img src={c.image_url} style={{ width:52, height:72, borderRadius:4, display:'block' }} alt={c.name} />
                                             <div style={{ position:'absolute', bottom:2, right:2, background:'rgba(0,0,0,0.8)', color:'white', fontSize:9, fontWeight:'bold', borderRadius:3, padding:'0 3px' }}>
-                                                {getPTString(c)}
+                                                {(() => { const x = statsOf(c, myBattlefield); return `${x.p}/${x.t}`; })()}
                                             </div>
                                             <div style={{ color:'#9ca3af', fontSize:8, textAlign:'center', marginTop:2, maxWidth:52, overflow:'hidden', whiteSpace:'nowrap', textOverflow:'ellipsis' }}>
-                                                {getPTString(c)} — {c.name}
+                                                {(() => { const x = statsOf(c, myBattlefield); return `${x.p}/${x.t}`; })()} — {c.name}
                                             </div>
                                         </div>
                                     );
@@ -2582,6 +2956,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const [counterPick, setCounterPick] = useState(null);
             // „Karten millen …“: null oder { n }
             const [millPrompt, setMillPrompt] = useState(null);
+            // Bibliothek durchsuchen / oberste X ansehen / Typecycling: { mode: 'search'|'top'|'tutor', title, ids?, filter?, shuffle, allowed?, label? }
+            const [libView, setLibView] = useState(null);
+            // „Stärke/Widerstand anpassen…“: { card, zone, p, t, eot }
+            const [ptEdit, setPtEdit] = useState(null);
+            // Vorlage für das Token-Fenster (aus dem Regeltext einer Karte) oder null
+            const [tokenPreset, setTokenPreset] = useState(null);
             // { card, fromZone, type: 'shock'|'check'|'bounce'|'pain'|'reveal'|'scry'|'surveil'|'slow'|'fast' } // triggers waiting to be ordered onto stack
             const isResolvingCombatRef = React.useRef(false);
             const [cmdDmgOpen, setCmdDmgOpen] = useState(false);
@@ -2609,6 +2989,11 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const [manaChoice, setManaChoice] = useState(null); // { card, options: ['W','U',...], pos: {x,y} }
             const combatState = lobbyState?.combat || null;
             const toggleAttacker = (card) => {
+                // Verteidiger kann nicht angreifen (Schlüsselwort aus Text, Token oder verliehen)
+                if (!pendingAttackers.some(a => a.card.instanceId === card.instanceId) && statsOf(card, [...(myState?.battlefieldLower || []), ...(myState?.battlefieldUpper || [])]).keywords.includes('defender')) {
+                    addToast(`🛡 ${cardName(card)} ist ein Verteidiger und kann nicht angreifen`, 'yellow');
+                    return;
+                }
                 setPendingAttackers(prev =>
                     prev.find(a => a.card.instanceId === card.instanceId)
                         ? prev.filter(a => a.card.instanceId !== card.instanceId)
@@ -2980,7 +3365,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         if (a.card?.isToken) return; // Token-Aura (Kopie) verschwindet
                         if (!a.ownerId || a.ownerId === user.uid) ownGy.push(resetFace(a.card || a));
                         else falls.push({ id: generateId(), targetPlayerId: a.ownerId, card: resetFace(a.card || a) });
-                    } else if (a.kind === 'equipment') looseEquip.push({ ...(a.card || a), isTapped: false, x: card.x, y: card.y });
+                    } else if (a.kind === 'equipment') {
+                        // Ausrüstung eines Mitspielers (er hat meine Kreatur ausgerüstet): lose zurück auf SEIN Spielfeld
+                        const eq = { ...(a.card || a), instanceId: a.instanceId, isTapped: !!a.isTapped };
+                        if (a.ownerId && a.ownerId !== user.uid) { delete eq.x; delete eq.y; falls.push({ id: generateId(), targetPlayerId: a.ownerId, card: eq, toBattlefield: true }); }
+                        else looseEquip.push({ ...eq, x: card.x, y: card.y });
+                    }
                 });
                 if (sendRequests) falls.forEach(f => pushRoomRequest('auraFallRequests', f));
                 return { ownGy, looseEquip, falls };
@@ -3064,7 +3454,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
 
             // Builds a placeholder-image token the same way createTokens does, for use inside hooks that run
             // before createTokens itself is defined further down (see the token-request listener below).
-            const buildPlaceholderTokens = ({ name, stats, quantity, colors, ability }, idPrefix = null) => {
+            const buildPlaceholderTokens = (spec, idPrefix = null) => {
+                const { name, stats, quantity, colors, ability } = spec;
                 const bfWidth = playerLowerBattlefieldRef.current?.clientWidth || window.innerWidth;
                 const bfHeight = playerLowerBattlefieldRef.current?.clientHeight || 300;
                 const tokens = [];
@@ -3078,6 +3469,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     tokens.push({
                         // feste IDs je Anfrage: dieselbe Anfrage kann nie zwei Token-Sätze erzeugen
                         instanceId: idPrefix ? `${idPrefix}-${i}` : generateId(), name, p_t: stats || null, colors, ability: ability || null,
+                        ...tokenFields(spec),
                         image_url: placeholderUrl, isTokenPlaceholder: true, isTapped: false, isToken: true,
                         counters: [], x, y
                     });
@@ -3116,13 +3508,22 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             useEffect(() => {
                 processRequests('auraFallRequests', (mine, d) => {
                     const inGy = new Set((d.graveyard || []).map(c => c.instanceId));
-                    const fresh = mine.filter(r => r.card && !inGy.has(r.card.instanceId));
+                    const onBf = new Set([...(d.battlefieldLower || []), ...(d.battlefieldUpper || [])].flatMap(c => [c.instanceId, ...(c.attachments || []).map(a => a.instanceId)]));
+                    // Meine Ausrüstung fiel von der Kreatur eines Mitspielers: lose zurück auf mein Spielfeld (nie doppelt)
+                    const eqBack = mine.filter(r => r.card && r.toBattlefield && !onBf.has(r.card.instanceId)).map(r => {
+                        const c = { ...r.card }; delete c.attachments;
+                        const { x, y } = getDefaultSpawnPosition(c);
+                        return { ...c, x, y };
+                    });
+                    const fresh = mine.filter(r => r.card && !r.toBattlefield && !inGy.has(r.card.instanceId));
                     const cards = fresh.map(r => resetFace(r.card));
-                    if (!cards.length) return {};
+                    if (!cards.length && !eqBack.length) return {};
                     const left = fresh.filter(r => r.reason === 'target_left').map(r => resetFace(r.card));
                     return {
-                        state: { graveyard: [...cards, ...(d.graveyard || [])] },
+                        state: { ...(cards.length ? { graveyard: [...cards, ...(d.graveyard || [])] } : {}), ...(eqBack.length ? { battlefieldLower: [...(d.battlefieldLower || []), ...eqBack] } : {}) },
                         after: () => {
+                            if (eqBack.length) { addToast(`⚔ ${eqBack.map(cardName).join(', ')} liegt wieder lose auf deinem Spielfeld`, 'blue'); logEvent(`${eqBack.map(cardName).join(', ')}: Träger hat das Spielfeld verlassen – Ausrüstung liegt lose`, eqBack); }
+                            if (!cards.length) return;
                             addToast(`💀 ${cards.map(cardName).join(', ')} → dein Friedhof`, 'red');
                             if (left.length) logEvent(`${left.map(cardName).join(', ')} → Friedhof (Ziel hat das Spielfeld verlassen)`, left);
                         },
@@ -3217,7 +3618,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             if (cmdDead.length) logEvent(`${cmdDead.map(cardName).join(', ')} stirbt (Commander)`, cmdDead);
                             if (normalDead.length) addToast(`💀 ${normalDead.map(c => c.name).join(', ')} → Friedhof`, 'red');
                             if (enduringCards.length) addToast(`♾️ ${enduringCards.map(c => c.name).join(', ')} kehrt als Verzauberung zurück`, 'purple');
-                            normalDead.forEach(dead => { fireTriggers('dies', dead); fireTriggers('creature_dies', dead); });
+                            announceDeaths(deadCards);
                         },
                     };
                 });
@@ -3251,6 +3652,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const phase = phaseRaw && phaseRaw.player === activePlayerId && PHASE_STEPS.includes(phaseRaw.step) ? phaseRaw : null;
             const curStep = phase ? phase.step : 'main1';
             const turnKey = phase ? `${phase.turn}-${phase.player}` : 'legacy';
+            arenaTurnKey = turnKey; // für statsOf („bis Zugende“)
             const stepKey = `${turnKey}:${curStep}`;
             const hasMyState = !!myState;
 
@@ -3355,10 +3757,105 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 if (!list.length) return;
                 setHints(prev => {
                     const have = new Set(prev.map(h => h.key));
-                    return [...prev, ...list.filter(h => !have.has(h.key)).map(h => ({ ...h, id: generateId(), turnKey }))].slice(-12);
+                    return [...prev, ...list.filter(h => !have.has(h.key) && have.add(h.key)).map(h => ({ ...h, id: generateId(), turnKey }))].slice(-12);
                 });
             };
             const myPermanents = () => [...(myState?.battlefieldLower || []), ...(myState?.battlefieldUpper || [])];
+            // Alle Permanents des Beherrschers einer Karte (für Anthems) und ihre effektiven Werte/Schlüsselwörter
+            const permsOf = (uid) => { const st = uid === user.uid ? myState : opponentStates[uid]; return [...(st?.battlefieldLower || []), ...(st?.battlefieldUpper || [])]; };
+            const controllerOf = (instanceId) => {
+                if (myPermanents().some(c => c.instanceId === instanceId)) return user.uid;
+                return opponentIds.find(id => permsOf(id).some(c => c.instanceId === instanceId)) || null;
+            };
+            // Karte mit aktuellen Werten/Schlüsselwörtern (für Block-Prüfung, Kampffenster) – immer vom echten Spielfeld gelesen
+            const withStats = (card) => {
+                if (!card) return card;
+                const uid = controllerOf(card.instanceId);
+                const live = uid ? permsOf(uid).find(c => c.instanceId === card.instanceId) : null;
+                if (!live) return card;
+                const s = statsOf(live, permsOf(uid));
+                return { ...live, p_t: `${s.p}/${s.t}`, power: String(s.p), toughness: String(s.t), counters: [], keywords: s.keywords, kwc: true };
+            };
+            // Kampfeintrag (Angreifer/Blocker) mit den AKTUELLEN Schlüsselwörtern der Karte auf dem Spielfeld (z. B. Ausrüstung
+            // oder Schlüsselwort-Marker nach dem Erklären); liegt sie nicht mehr dort, bleiben die gespeicherten
+            const liveKwOf = (c, uid) => {
+                if (!c || !uid) return c;
+                const perms = permsOf(uid);
+                const live = perms.find(x => x.instanceId === c.instanceId);
+                return live ? { ...c, keywords: statsOf(live, perms).keywords, kwc: true } : c;
+            };
+            // Hinweis mit „Ausführen“, wenn der Effektteil ein einfacher Effekt ist (Karte ziehen, Leben, Schaden an jeden Gegner, Token)
+            const effHint = (h) => {
+                const clause = triggerClause(h.sentence);
+                const eff = parseSimpleEffects(clause);
+                return eff.length ? { ...h, canDraw: false, actionLabel: 'Ausführen', action: { type: 'effects', effects: eff, clause, src: h.cardName } } : { ...h, canDraw: hintCanDraw(h.sentence) };
+            };
+            const stripAbilityWord = (s) => String(s).replace(/^[A-Za-z][A-Za-z' ]*\s+[—–-]\s+/, '');
+            // Hinweise für ein Ereignis mit Subjekt: watchers (meine Permanents) × Sätze mit `re` (Gruppe 1 = Subjekt)
+            const subjectHints = ({ re, targets, targetsMine, watchers, reason, keyPrefix, hostRe = null }) => {
+                const found = [];
+                targets.forEach(tg => {
+                    watchers.forEach(w => hintSentences(w).forEach(raw => {
+                        const sentence = stripAbilityWord(raw);
+                        const m = sentence.match(re);
+                        if (!m || !subjMatches(m[1], w, tg, targetsMine)) return;
+                        const once = /^one or more\b/i.test(m[1].trim());
+                        found.push(effHint({ sentence, reason: typeof reason === 'function' ? reason(tg) : reason, key: `${keyPrefix}:${w.instanceId}:${once ? '*' : tg.instanceId}:${sentence}`, cardName: cardName(w), srcId: w.instanceId, srcImg: w.image_url || '' }));
+                    }));
+                    // Anhänge des Ziels: „Whenever equipped/enchanted creature …“
+                    if (hostRe) (tg.attachments || []).forEach(a => hintSentences(a.card || a).forEach(raw => {
+                        const sentence = stripAbilityWord(raw);
+                        if (!hostRe.test(sentence)) return;
+                        found.push(effHint({ sentence, reason: `${typeof reason === 'function' ? reason(tg) : reason} (Träger ${cardName(tg)})`, key: `${keyPrefix}:${a.instanceId}:${tg.instanceId}:${sentence}`, cardName: cardName(a.card || a), srcId: a.instanceId, srcImg: (a.card || a).image_url || a.image_url || '' }));
+                    }));
+                });
+                return found;
+            };
+            // Auslöser mit einfachen Effekten (Karte ziehen, Leben, Schaden/Lebensverlust jedes Gegners, Token) kommen wie die
+            // Zauberauslöser als eigene Einträge auf den Stack (Auflösen → applySimpleEffects); alles andere bleibt ein Hinweis.
+            // → die übrigen Hinweise
+            const hintsToStack = (list) => {
+                const seen = new Set();
+                const uniq = (list || []).filter(h => h && !seen.has(h.key) && seen.add(h.key));
+                const toStack = uniq.filter(h => h.action?.type === 'effects' && (h.action.effects || []).length);
+                if (toStack.length) {
+                    const entries = toStack.map(h => sanitize({
+                        instanceId: generateId(), isTrigger: true,
+                        triggerEffect: h.action.effects[0].effect, triggerAmount: h.action.effects[0].amount || 0, triggerEffects: h.action.effects,
+                        triggerText: `${h.cardName}: ${h.sentence}`, triggerClause: h.action.clause || '',
+                        card: { name: h.cardName || 'Auslöser', image_url: h.srcImg || '', instanceId: h.srcId || generateId(), type_line: 'Triggered Ability' },
+                        ownerId: user.uid, ownerName: myName(), timestamp: Date.now(),
+                    }));
+                    runTx(async (tx) => {
+                        const snap = await tx.get(roomRef);
+                        if (!snap.exists()) return;
+                        tx.update(roomRef, { stack: [...entries.reverse(), ...(snap.data().stack || [])] });
+                    }).then(() => {
+                        logEvent(`löst aus: ${toStack.map(h => `${h.cardName} (${h.reason})`).join(', ')}`);
+                        addToast(`⚡ ${toStack.map(h => h.cardName).join(', ')} löst aus`, 'yellow');
+                    }).catch(err => addToast(`Stack konnte nicht gespeichert werden: ${err.message}`, 'red'));
+                }
+                return uniq.filter(h => !toStack.includes(h));
+            };
+            const DIES_RE = /^when(?:ever)? (.+?) (?:dies|is put into a graveyard from the battlefield)\b/i;
+            const DIES_HOST_RE = /^when(?:ever)? (?:equipped|enchanted) creature dies\b/i;
+            // Meine Kreaturen sind gestorben (Spielfeld → Friedhof): Hinweise für „When ~ dies“, „Whenever (another) creature
+            // (you control) dies“ und Anhänge; die Mitspieler erfahren es über room.deathEvents (die letzten 12 Ereignisse).
+            const announceDeaths = (deadCards) => {
+                const dead = (deadCards || []).filter(c => c && isCreatureLike(frontFace(c)));
+                if (!dead.length) return;
+                const seen = new Set();
+                const watchers = [...dead, ...myPermanents()].filter(c => !seen.has(c.instanceId) && seen.add(c.instanceId));
+                const key = `dies:${dead.map(c => c.instanceId).join(',')}:${Date.now()}`;
+                pushHints(hintsToStack(subjectHints({ re: DIES_RE, targets: dead, targetsMine: true, watchers, reason: (tg) => `${cardName(tg)} stirbt`, keyPrefix: key, hostRe: DIES_HOST_RE })));
+                const ev = { id: generateId(), at: Date.now(), uid: user.uid, name: getPlayerName(user.uid),
+                    dead: dead.map(c => ({ instanceId: c.instanceId, name: cardName(c), type_line: curTypeLine(c) || (c.isToken ? 'Token Creature' : ''), isToken: !!c.isToken, colors: Array.isArray(c.colors) ? c.colors : [] })) };
+                runTx(async (tx) => {
+                    const snap = await tx.get(roomRef);
+                    if (!snap.exists()) return;
+                    tx.update(roomRef, { deathEvents: [...(snap.data().deathEvents || []), ev].slice(-12) });
+                }).catch(() => {});
+            };
             // Blocker-Schritt fertig (alle anwesenden Verteidiger haben gepasst / sind gegangen) → der Client des Angreifers
             // schaltet automatisch in den Schadensschritt (siehe goToStep; Transaktion, nur vorwärts → nie doppelt).
             const autoDamageRef = useRef(null);
@@ -3435,10 +3932,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const attacking = new Set(attackSig.split(','));
                 const found = [];
                 myPermanents().forEach(card => {
-                    attackHintsFor(card, attacking.has(card.instanceId), attacking.size > 0).forEach(h => found.push({ ...h, key: `atk:${turnKey}:${card.instanceId}:${h.sentence}`, cardName: card.name, canDraw: hintCanDraw(h.sentence) }));
-                    if (attacking.has(card.instanceId)) (card.attachments || []).forEach(a => attachmentAttackHintsFor(a.card || a).forEach(h => found.push({ ...h, key: `atk:${turnKey}:${a.instanceId}:${h.sentence}`, cardName: (a.card || a).name, canDraw: hintCanDraw(h.sentence) })));
+                    attackHintsFor(card, attacking.has(card.instanceId), attacking.size > 0).forEach(h => found.push(effHint({ ...h, key: `atk:${turnKey}:${card.instanceId}:${h.sentence}`, cardName: card.name, srcId: card.instanceId, srcImg: card.image_url || '' })));
+                    if (attacking.has(card.instanceId)) (card.attachments || []).forEach(a => attachmentAttackHintsFor(a.card || a).forEach(h => found.push(effHint({ ...h, key: `atk:${turnKey}:${a.instanceId}:${h.sentence}`, cardName: (a.card || a).name, srcId: a.instanceId, srcImg: (a.card || a).image_url || a.image_url || '' }))));
                 });
-                pushHints(found);
+                pushHints(hintsToStack(found));
             }, [attackSig, hasMyState]);
             // Ereignis im Kampf: eine nichtspielstein-Kreatur kommt unter meiner Kontrolle ins Spiel (z. B. The Blue Spirit)
             const myBfIds = myPermanents().map(c => c.instanceId).join(',');
@@ -3458,6 +3955,62 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 })));
                 pushHints(found);
             }, [myBfIds, hasMyState]);
+            // Blocker stehen fest (Kampf → „resolving“): „Whenever ~ blocks“ (meine Blocker), „… becomes blocked“ /
+            // „… attacks and isn't blocked“ (meine Angreifer)
+            const blockSig = combatState && combatState.phase === 'resolving' ? `${turnKey}:${JSON.stringify(Object.entries(combatState.blockerMap || {}).map(([a, b]) => [a, b?.instanceId]).sort())}:${(combatState.attackers || []).map(a => a.instanceId).sort().join(',')}` : '';
+            useEffect(() => {
+                if (!blockSig || !hasMyState || hintSeen(`blk:${blockSig}`)) return;
+                const bm = combatState.blockerMap || {};
+                const mine = myPermanents();
+                const byId = (id) => mine.find(c => c.instanceId === id);
+                const found = [];
+                const myBlockers = Object.values(bm).filter(b => b?.blockerOwnerId === user.uid).map(b => byId(b.instanceId)).filter(Boolean);
+                if (myBlockers.length) found.push(...subjectHints({ re: /^whenever (.+?) (?:attacks or )?blocks\b/i, targets: myBlockers, targetsMine: true, watchers: mine, reason: (tg) => `${cardName(tg)} blockt`, keyPrefix: `blk:${turnKey}`, hostRe: /^whenever (?:equipped|enchanted) creature (?:attacks or )?blocks\b/i }));
+                if (combatState.attackerId === user.uid) {
+                    const atks = (combatState.attackers || []).map(a => byId(a.instanceId)).filter(Boolean);
+                    const blocked = atks.filter(a => bm[a.instanceId]), unblocked = atks.filter(a => !bm[a.instanceId]);
+                    found.push(...subjectHints({ re: /^whenever (.+?) (?:blocks or )?becomes blocked\b/i, targets: blocked, targetsMine: true, watchers: mine, reason: (tg) => `${cardName(tg)} wird geblockt (${bm[tg.instanceId]?.name || ''})`, keyPrefix: `bbd:${turnKey}`, hostRe: /^whenever (?:equipped|enchanted) creature becomes blocked\b/i }));
+                    found.push(...subjectHints({ re: /^whenever (.+?) attacks and isn't blocked\b/i, targets: unblocked, targetsMine: true, watchers: mine, reason: (tg) => `${cardName(tg)} ungeblockt`, keyPrefix: `unb:${turnKey}` }));
+                }
+                pushHints(hintsToStack(found));
+            }, [blockSig, hasMyState]);
+            // Kreaturen der Mitspieler sterben (room.deathEvents): „Whenever a/another creature dies“,
+            // „… a creature an opponent controls dies“ meiner Permanents
+            // Ereignisse, die beim Laden schon im Raum standen, sind alt (kein Uhrenvergleich zwischen Geräten)
+            const deathBaseRef = useRef(null);
+            const deathSig = (lobbyState?.deathEvents || []).map(e => e.id).join(',');
+            useEffect(() => {
+                if (!hasMyState || !lobbyState) return;
+                if (!deathBaseRef.current) { deathBaseRef.current = new Set((lobbyState.deathEvents || []).map(e => e?.id)); return; }
+                (lobbyState.deathEvents || []).forEach(e => {
+                    if (!e || deathBaseRef.current.has(e.id) || e.uid === user.uid || !Array.isArray(e.dead)) return;
+                    if (hintSeen(`odies:${e.id}`)) return;
+                    const targets = e.dead.map(d => ({ ...d, oracle_text: '' }));
+                    pushHints(hintsToStack(subjectHints({ re: DIES_RE, targets, targetsMine: false, watchers: myPermanents(), reason: (tg) => `${tg.name} stirbt (${e.name})`, keyPrefix: `odies:${e.id}` })));
+                });
+            }, [deathSig, hasMyState, !!lobbyState]);
+            // „Bis Zugende“-Änderungen von Stärke/Widerstand nach dem Zugwechsel aus meinem Spielstand entfernen
+            // (statsOf beachtet sie ohnehin nur im passenden Zug)
+            const staleEot = myPermanents().some(c => c.ptModEot && c.ptModEot.key !== turnKey);
+            useEffect(() => {
+                if (!staleEot || !phase) return;
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return;
+                    const d = snap.data();
+                    const clean = (arr) => (arr || []).map(c => { if (!c.ptModEot || c.ptModEot.key === turnKey) return c; const n = { ...c }; delete n.ptModEot; return n; });
+                    tx.update(myStateRef, { battlefieldLower: clean(d.battlefieldLower), battlefieldUpper: clean(d.battlefieldUpper) });
+                }).catch(() => {});
+            }, [staleEot, turnKey]);
+            // Zustandsbasierte Aktion (Regel 704.5f): meine Kreatur hat Widerstand 0 oder weniger (−1/−1-Marker, Änderung, Anthem)
+            // → Hinweis mit „In den Friedhof“ (nicht automatisch: Werte können unvollständig erkannt sein)
+            const zeroTough = hasMyState ? myPermanents().filter(c => (isCreatureLike(c) || c.isCrewed) && hasPTData(c)).map(c => [c, statsOf(c, myPermanents()).t]).filter(([, t]) => t <= 0) : [];
+            const zeroSig = zeroTough.map(([c, t]) => `${c.instanceId}=${t}`).join(',');
+            useEffect(() => {
+                if (!zeroSig) return;
+                pushHints(zeroTough.map(([c, t]) => ({ cardName: cardName(c), reason: `Widerstand ${t}`, sentence: 'Zustandsbasierte Aktion: Kreatur mit Widerstand 0 oder weniger kommt in den Friedhof (Regel 704.5f).',
+                    key: `sba:${turnKey}:${c.instanceId}:${t}`, actionLabel: 'In den Friedhof', action: { type: 'toGy', id: c.instanceId } })));
+            }, [zeroSig, turnKey]);
             // Alte Hinweise verschwinden beim Zugwechsel
             useEffect(() => { setHints(prev => prev.filter(h => h.turnKey === turnKey)); }, [turnKey]);
 
@@ -3621,15 +4174,149 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 logEvent(`millt ${n}: ${names}`, milled);
             };
 
-            const shuffleLibrary = () => {
-                const newLib = [...myState.library];
+            // Mischen als Transaktion auf dem frischen Stand (nach Bibliotheksaktionen kann der lokale Stand noch veraltet sein)
+            const shuffleLibrary = () => runTx(async (tx) => {
+                const snap = await tx.get(myStateRef);
+                if (!snap.exists()) return false;
+                const newLib = [...(snap.data().library || [])];
                 for (let i = newLib.length - 1; i > 0; i--) {
                     const j = Math.floor(Math.random() * (i + 1));
                     [newLib[i], newLib[j]] = [newLib[j], newLib[i]];
                 }
-                updateMyState({ library: newLib });
-                addToast('🔀 Bibliothek gemischt', 'purple');
-                logEvent('mischt die Bibliothek');
+                tx.update(myStateRef, { library: newLib });
+                return true;
+            }).then(ok => { if (!ok) return; addToast('🔀 Bibliothek gemischt', 'purple'); logEvent('mischt die Bibliothek'); })
+                .catch(err => addToast(`❌ ${err.message}`, 'red'));
+
+            // ── BIBLIOTHEK DURCHSUCHEN ─────────────────────────────────────────
+            // Karte aus der Bibliothek in eine Zone (Transaktion). Protokoll: Hand/Bibliothek ohne Namen, öffentliche Zonen mit Namen.
+            const libraryMove = (card, dest, { reveal = null } = {}) => {
+                if (dest === 'battlefield') {
+                    const fresh = (myState.library || []).find(c => c.instanceId === card.instanceId);
+                    if (!fresh) return Promise.resolve(null);
+                    if (isAuraCard(frontFace(fresh)) && !isLand(frontFace(fresh))) closeLibView(!!libView?.shuffle); // Zielwahl braucht den Tisch; „Danach mischen“ gilt trotzdem
+                    putOntoBattlefield(fresh, 'library');
+                    return Promise.resolve(fresh);
+                }
+                return runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return null;
+                    const d = snap.data();
+                    const lib = d.library || [];
+                    const c = lib.find(x => x.instanceId === card.instanceId);
+                    if (!c) return null;
+                    let rest = lib.filter(x => x.instanceId !== c.instanceId);
+                    const upd = {};
+                    if (dest === 'hand') { upd.hand = [...(d.hand || []), c]; Object.assign(upd, cmdPendPatch([c], 'hand', d.cmdPending)); }
+                    else if (dest === 'graveyard') { upd.graveyard = [c, ...(d.graveyard || [])]; Object.assign(upd, cmdPendPatch([c], 'graveyard', d.cmdPending)); }
+                    else if (dest === 'exile') { upd.exile = [c, ...(d.exile || [])]; Object.assign(upd, cmdPendPatch([c], 'exile', d.cmdPending)); }
+                    else if (dest === 'top') rest = [c, ...rest];
+                    else if (dest === 'bottom') rest = [...rest, c];
+                    else return null;
+                    upd.library = rest;
+                    tx.update(myStateRef, upd);
+                    return c;
+                }).then(c => {
+                    if (!c) { addToast('Karte liegt nicht mehr in der Bibliothek', 'yellow'); return null; }
+                    const n = cardName(c);
+                    if (dest === 'hand') logEvent(reveal ? `zeigt ${n} vor und nimmt sie auf die Hand (${reveal})` : 'nimmt eine Karte aus der Bibliothek auf die Hand', reveal ? [c] : null);
+                    else if (dest === 'graveyard') logEvent(`${n}: Bibliothek → Friedhof`, [c]);
+                    else if (dest === 'exile') logEvent(`${n}: Bibliothek → Exil`, [c]);
+                    else if (dest === 'top') logEvent('legt eine Karte aus der Bibliothek oben auf die Bibliothek');
+                    else if (dest === 'bottom') logEvent('legt eine Karte aus der Bibliothek unter die Bibliothek');
+                    return c;
+                }).catch(err => { addToast(`❌ ${err.message}`, 'red'); return null; });
+            };
+            const openLibrarySearch = () => setLibView({ mode: 'search', title: 'Karten aus dem Deck holen', shuffle: true });
+            const openLibraryTop = (n) => setLibView({ mode: 'top', title: `Oberste ${n} Karten`, ids: (myState.library || []).slice(0, n).map(c => c.instanceId), shuffle: false });
+            const closeLibView = (shuffle) => { setLibView(null); setHoveredCard(null); if (shuffle) shuffleLibrary(); };
+            const libAction = (card, dest) => {
+                const v = libView;
+                libraryMove(card, dest, { reveal: v?.mode === 'tutor' ? v.label : null }).then(c => {
+                    // Typecycling: genau eine Karte, danach mischen und schließen
+                    if (c && v?.mode === 'tutor') closeLibView(true);
+                });
+            };
+
+            // ── CYCLING ───────────────────────────────────────────────────────
+            // Karte abwerfen; normales Cycling zieht eine Karte, Typecycling/Landcycling öffnet die Suche (danach mischen).
+            const cycleCard = (card, cyc) => {
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return null;
+                    const d = snap.data();
+                    if (!(d.hand || []).some(c => c.instanceId === card.instanceId)) return null;
+                    const hand = (d.hand || []).filter(c => c.instanceId !== card.instanceId);
+                    const lib = [...(d.library || [])];
+                    let drawn = null;
+                    if (!cyc.search && lib.length) { drawn = lib.shift(); hand.push(drawn); }
+                    const p1 = cmdPendPatch([card], 'graveyard', d.cmdPending);
+                    const p2 = drawn ? cmdPendPatch([drawn], 'hand', p1.cmdPending || d.cmdPending) : {};
+                    tx.update(myStateRef, { hand, graveyard: [card, ...(d.graveyard || [])], library: lib, ...p1, ...p2 });
+                    return { drawn: !!drawn };
+                }).then(res => {
+                    if (!res) { addToast(`${cardName(card)} ist nicht mehr auf der Hand`, 'yellow'); return; }
+                    const n = cardName(card);
+                    const what = `${cyc.label}${cyc.cost ? ` ${cyc.cost}` : ''}`;
+                    if (cyc.search) {
+                        logEvent(`cycelt ${n} (${what}) und sucht ${cycleSearchLabel(cyc.search) === 'Land' ? 'ein Land' : `eine Karte: ${cycleSearchLabel(cyc.search)}`}`, [card]);
+                        setLibView({ mode: 'tutor', title: `${what}: ${cycleSearchLabel(cyc.search)} suchen`, filter: cyc.search, allowed: ['hand'], shuffle: true, label: cyc.label });
+                    } else {
+                        logEvent(`cycelt ${n} (${what})${res.drawn ? ' und zieht 1 Karte' : ' – Bibliothek leer'}`, [card]);
+                        addToast(`♻ ${n} gecycelt${res.drawn ? ' – 1 Karte gezogen' : ''}`, 'blue');
+                    }
+                    cycleHints(card);
+                }).catch(err => addToast(`❌ ${err.message}`, 'red'));
+            };
+            // „Whenever you cycle (or discard) a card …“ meiner Permanents, „When you cycle ~ …“ der Karte selbst
+            const cycleHints = (card) => {
+                const found = [];
+                const k = `cyc:${card.instanceId}:${Date.now()}`;
+                myPermanents().forEach(w => hintSentences(w).forEach(raw => {
+                    const sentence = stripAbilityWord(raw);
+                    if (/^whenever you cycle(?: or discard)?(?: (?:a|another|one or more) (?:nonland )?cards?)?\s*,/i.test(sentence) || /^whenever you cycle\b/i.test(sentence))
+                        found.push(effHint({ sentence, reason: `Cycling: ${cardName(card)}`, key: `${k}:${w.instanceId}:${sentence}`, cardName: cardName(w), srcId: w.instanceId, srcImg: w.image_url || '' }));
+                }));
+                hintSentences(card).forEach(raw => {
+                    const sentence = stripAbilityWord(raw);
+                    const m = sentence.match(/^when(?:ever)? you cycle (?:or discard )?(.+?)\s*,/i);
+                    if (m && subjMatches(m[1], card, card, true)) found.push(effHint({ sentence, reason: 'Beim Cyceln', key: `${k}:self:${sentence}`, cardName: cardName(card), srcId: card.instanceId, srcImg: card.image_url || '' }));
+                });
+                pushHints(hintsToStack(found));
+            };
+
+            // ── STÄRKE/WIDERSTAND ANPASSEN ─────────────────────────────────────
+            const openPtEdit = (card, zone) => {
+                const eotNow = card.ptModEot && card.ptModEot.key === turnKey ? card.ptModEot : null;
+                setPtEdit({ card, zone, eot: true, p: eotNow?.p || 0, t: eotNow?.t || 0 });
+            };
+            const savePtEdit = (pe, reset = false) => {
+                const { card, eot } = pe;
+                const p = reset ? 0 : (parseInt(pe.p, 10) || 0), t = reset ? 0 : (parseInt(pe.t, 10) || 0);
+                setPtEdit(null);
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return false;
+                    const d = snap.data();
+                    let hit = false;
+                    const apply = (arr) => (arr || []).map(c => {
+                        if (c.instanceId !== card.instanceId) return c;
+                        hit = true;
+                        const n = { ...c };
+                        if (reset) { delete n.ptMod; delete n.ptModEot; }
+                        else if (eot) { if (p || t) n.ptModEot = { p, t, key: turnKey }; else delete n.ptModEot; }
+                        else { if (p || t) n.ptMod = { p, t }; else delete n.ptMod; }
+                        return n;
+                    });
+                    const upd = { battlefieldLower: apply(d.battlefieldLower), battlefieldUpper: apply(d.battlefieldUpper) };
+                    if (!hit) return false;
+                    tx.update(myStateRef, upd);
+                    return true;
+                }).then(ok => {
+                    if (!ok) return;
+                    const sg = (x) => `${x >= 0 ? '+' : ''}${x}`;
+                    logEvent(reset ? `${cardName(card)}: Stärke/Widerstand zurückgesetzt` : `${cardName(card)}: ${sg(p)}/${sg(t)} ${eot ? 'bis Zugende' : '(dauerhaft)'}`, [card]);
+                }).catch(err => addToast(`❌ ${err.message}`, 'red'));
             };
 
             // Opens the Scry/Surveil/Look overlay for the top N cards of the library.
@@ -4156,6 +4843,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const placeAuraLoose = (spec = auraTarget) => {
                 setAuraTarget(null);
                 if (!spec) return;
+                if (spec.source === 'equip') return; // Ausrüsten abgebrochen – bleibt, wo sie ist
                 if (spec.source === 'stack') { moveStackCardToBattlefield(spec.stackEntry, 'lower', true); return; }
                 if (spec.source === 'bf') return; // liegt schon lose
                 const { x, y } = getDefaultSpawnPosition(spec.aura);
@@ -4169,6 +4857,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const chooseAuraTarget = (targetCard, targetZone, targetPlayerId, spec = auraTarget) => {
                 if (!spec) return;
                 setAuraTarget(null);
+                if (spec.source === 'equip') { equipTo(spec.aura, targetCard, targetZone, targetPlayerId); return; }
                 // Aura vom Stack: erst (transaktional) vom Stack nehmen, dann anlegen – nie doppelt
                 if (spec.source === 'stack' && !spec.claimed) { claimStackEntry(spec.stackEntry, () => chooseAuraTarget(targetCard, targetZone, targetPlayerId, { ...spec, claimed: true })); return; }
                 const aura = cleanLeaving(spec.aura);
@@ -4348,6 +5037,11 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const a = h.action || {};
                 if (a.type === 'gyCast') { setViewingZone({ zone: 'graveyard', filter: { maxMv: a.maxMv, types: a.types || [] }, free: !!a.free, label: `${h.cardName}: MW ≤ ${a.maxMv}` }); return; }
                 if (a.type === 'scry' || a.type === 'surveil') openLibraryAction(a.type, a.n || 1);
+                if (a.type === 'toGy') { const c = myPermanents().find(x => x.instanceId === a.id); if (c) moveCardToZone(c, 'graveyard'); return; }
+                if (a.type === 'effects') {
+                    const parts = applySimpleEffects(a.effects || [], a.clause, a.src || h.cardName);
+                    logEvent(`Auslöser ${a.src || h.cardName}: ${parts.length ? parts.join(', ') : 'ausgeführt'}`);
+                }
             };
             // Kopie eines Stack-Eintrags (Zauber oder Auslöser) unter MEINER Kontrolle direkt auf den Stack. Kopien werden
             // nicht gewirkt (keine „Whenever you cast“-Auslöser), Magecraft („cast or copy“) löst aber aus.
@@ -4374,7 +5068,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             };
             // Token-Kopie eines Permanents (meins oder fremd) – gleiche Seite/Bild/Name/Werte/Text, ohne Marker/Anhänge/getappt
             const tokenCopyOf = (card) => {
-                const c = { ...card, isToken: true, isCopy: true, copyOf: card.instanceId, isTapped: false, counters: [] };
+                const c = { ...card, isToken: true, isCopy: true, copyOf: card.instanceId, isTapped: false, counters: [], keywords: ownKeywords({ ...card, counters: [] }) };
                 ['attachments', 'isCrewed', 'ownerId', 'isCommander', 'auras', 'x', 'y', 'isTokenPlaceholder'].forEach(k => delete c[k]);
                 return c;
             };
@@ -4410,27 +5104,96 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // real rule that you can only equip creatures you control). Unattaching from wherever it currently
             // sits (if anywhere) happens first, since an Equipment can only be on one creature at a time.
             const equipCardOnField = (equipmentCard, equipmentZone, targetCard, targetZone) => {
-                const stripFromAllHosts = (arr) => (arr || []).map(c => ({ ...c, attachments: (c.attachments || []).filter(a => a.instanceId !== equipmentCard.instanceId) }));
-                let nd = {
-                    battlefieldLower: stripFromAllHosts(myState.battlefieldLower).filter(c => c.instanceId !== equipmentCard.instanceId),
-                    battlefieldUpper: stripFromAllHosts(myState.battlefieldUpper).filter(c => c.instanceId !== equipmentCard.instanceId)
-                };
-                const attachment = { instanceId: equipmentCard.instanceId, kind: 'equipment', name: equipmentCard.name, image_url: equipmentCard.image_url, card: equipmentCard, ownerId: user.uid };
-                const attach = (arr) => arr.map(c => c.instanceId === targetCard.instanceId ? { ...c, attachments: [...(c.attachments || []), attachment] } : c);
-                nd.battlefieldLower = attach(nd.battlefieldLower);
-                nd.battlefieldUpper = attach(nd.battlefieldUpper);
-                updateMyState(nd);
+                // Ziehen auf eine fremde Kreatur nur, wenn der Text es erlaubt (sonst wie im Menü: nur eigene Kreaturen)
+                const ctrl = controllerOf(targetCard.instanceId) || user.uid;
+                if (ctrl !== user.uid && !equipAnyCreature(equipmentCard)) { addToast(`⚔ ${cardName(equipmentCard)} kann nur Kreaturen unter deiner Kontrolle ausrüsten`, 'yellow'); return; }
+                equipTo(equipmentCard, targetCard, targetZone, ctrl);
+            };
+
+            // ── AUSRÜSTEN ─────────────────────────────────────────────────────
+            // „Equip {1}“ / „Equip—Pay 3 life“ / „Equip legendary creature {3}“ → Kostentext oder ''
+            const equipCostOf = (card) => { const m = hintText(card).match(/(?:^|\n)\s*equip(?:\s+[a-z ]+?)?\s*(\{[^}\n]*\}(?:\s*\{[^}\n]*\})*|[—–-][^\n]+)/i); return m ? m[1].replace(/^[—–-]\s*/, '').replace(/\.$/, '').trim() : ''; };
+            // Darf die Ausrüstung auch fremde Kreaturen ausrüsten? Nur wenn der Text es ausdrücklich sagt.
+            const equipAnyCreature = (card) => /attach (?:it|this equipment|~) to target creature(?! you control)|creature an opponent controls|creature you don't control/i.test(hintText(card));
+            const startEquipTargeting = (equipCard, fromZone) => {
+                const any = equipAnyCreature(equipCard);
+                setCardMenu(null); setViewingZone(null);
+                setAuraTarget({ aura: equipCard, source: 'equip', fromZone, equip: true, enchant: { types: ['creature'], any: false, ctrl: any ? null : 'me', label: any ? 'Kreatur' : 'Kreatur unter deiner Kontrolle' } });
+                addToast(`⚔ ${cardName(equipCard)}: Kreatur zum Ausrüsten wählen${equipCostOf(equipCard) ? ` (Kosten ${equipCostOf(equipCard)})` : ''}`, 'yellow');
+            };
+            // Ausrüstung (lose oder an irgendeinem Träger) an `targetCard` hängen – eine Transaktion, nie doppelt.
+            const equipTo = (equipCard, targetCard, targetZone, targetPlayerId = user.uid) => {
+                const eqId = equipCard.instanceId;
+                if (targetCard.instanceId === eqId) return;
+                const foreign = targetPlayerId !== user.uid;
+                runTx(async (tx) => {
+                    const rs = foreign ? await tx.get(roomRef) : null;
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return null;
+                    const d = snap.data();
+                    let found = null;
+                    const strip = (arr) => (arr || []).filter(c => {
+                        if (c.instanceId === eqId) { found = found || { card: c, tapped: !!c.isTapped, from: null }; return false; }
+                        return true;
+                    }).map(c => {
+                        const at = (c.attachments || []).find(x => x.instanceId === eqId);
+                        if (!at) return c;
+                        found = found || { card: { ...(at.card || {}), instanceId: eqId }, tapped: !!at.isTapped, from: c };
+                        return { ...c, attachments: c.attachments.filter(x => x.instanceId !== eqId) };
+                    });
+                    let lower = strip(d.battlefieldLower), upper = strip(d.battlefieldUpper);
+                    if (!found) return { r: 'missing' };
+                    if (found.from && found.from.instanceId === targetCard.instanceId) return { r: 'same' };
+                    const ec = { ...found.card, isTapped: false };
+                    delete ec.x; delete ec.y; delete ec.attachments;
+                    const att = { instanceId: eqId, kind: 'equipment', name: cardName(ec), image_url: ec.image_url || '', card: ec, ownerId: ec.ownerId || user.uid, ...(found.tapped ? { isTapped: true } : {}) };
+                    if (!foreign) {
+                        let hit = false;
+                        const put = (arr) => arr.map(c => { if (c.instanceId !== targetCard.instanceId) return c; hit = true; return { ...c, attachments: [...(c.attachments || []), att] }; });
+                        lower = put(lower); upper = put(upper);
+                        if (!hit) return { r: 'notarget' };
+                        tx.update(myStateRef, { battlefieldLower: lower, battlefieldUpper: upper });
+                    } else {
+                        if (!rs?.exists()) return null;
+                        tx.update(myStateRef, { battlefieldLower: lower, battlefieldUpper: upper });
+                        tx.update(roomRef, { attachRequests: [...(rs.data().attachRequests || []), { id: generateId(), targetPlayerId, targetCardInstanceId: targetCard.instanceId, attachment: att, fromPlayerId: user.uid }] });
+                    }
+                    return { r: 'ok', ec, from: found.from };
+                }).then((res) => {
+                    if (!res) return;
+                    if (res.r === 'missing') { addToast(`${cardName(equipCard)} liegt nicht mehr auf deinem Spielfeld`, 'yellow'); return; }
+                    if (res.r === 'same') { addToast(`${cardName(equipCard)} rüstet ${cardName(targetCard)} bereits aus`, 'yellow'); return; }
+                    if (res.r === 'notarget') { addToast(`${cardName(targetCard)} ist nicht mehr auf dem Spielfeld`, 'yellow'); return; }
+                    const cost = equipCostOf(res.ec);
+                    logEvent(`rüstet ${cardName(targetCard)}${foreign ? ` (${getPlayerName(targetPlayerId)})` : ''} mit ${cardName(res.ec)} aus${cost ? ` (Ausrüsten ${cost})` : ''}${res.from ? ` – vorher an ${cardName(res.from)}` : ''}`, [res.ec, targetCard]);
+                    addToast(`⚔ ${cardName(res.ec)} → ${cardName(targetCard)}`, 'yellow');
+                }).catch(err => addToast(`❌ Ausrüsten fehlgeschlagen: ${err.message}`, 'red'));
+            };
+            // „Ablegen“: Ausrüstung vom Träger lösen – sie bleibt lose in der Artefaktreihe liegen
+            const unequip = (equipId) => {
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return null;
+                    const d = snap.data();
+                    let freed = null;
+                    const strip = (arr) => (arr || []).map(c => {
+                        const at = (c.attachments || []).find(x => x.instanceId === equipId);
+                        if (!at) return c;
+                        freed = { ...(at.card || {}), instanceId: equipId, isTapped: !!at.isTapped, x: c.x, y: c.y, host: c };
+                        return { ...c, attachments: c.attachments.filter(x => x.instanceId !== equipId) };
+                    });
+                    const lower = strip(d.battlefieldLower), upper = strip(d.battlefieldUpper);
+                    if (!freed) return null;
+                    const { host, ...loose } = freed;
+                    tx.update(myStateRef, { battlefieldLower: [...lower, loose], battlefieldUpper: upper });
+                    return { loose, host };
+                }).then(res => { if (res) logEvent(`legt ${cardName(res.loose)} von ${cardName(res.host)} ab (Ausrüstung liegt lose)`, [res.loose, res.host]); })
+                    .catch(err => addToast(`❌ ${err.message}`, 'red'));
             };
 
             // Detaches an Equipment and drops it back onto the battlefield as its own loose card (per the
             // real rule that unequipping just leaves the Equipment sitting there, not destroyed).
-            const unequipToField = (hostCard, hostZone, attachment) => {
-                const bf = (myState[hostZone] || []).map(c => 
-                    c.instanceId === hostCard.instanceId ? { ...c, attachments: (c.attachments || []).filter(a => a.instanceId !== attachment.instanceId) } : c
-                );
-                const freedCard = { ...attachment.card, isTapped: false, x: hostCard.x, y: hostCard.y };
-                updateMyState({ [hostZone]: [...bf, freedCard] });
-            };
+            const unequipToField = (hostCard, hostZone, attachment) => unequip(attachment.instanceId);
 
             // Moves a card off the stack and into MY graveyard/exile (e.g. an instant/sorcery finishing
             // resolution, or a permanent that got countered/etc.).
@@ -4470,13 +5233,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 }
             };
 
-            const createTokens = ({ name, stats, quantity, colors, ability }) => {
+            const createTokens = (spec) => {
+                const { name, stats, quantity, colors, ability } = spec;
                 // Build a minimal pseudo-card so getCardZoneType can classify the token the same way it does
                 // real cards: tokens with stats (p_t) read as creatures, named artifact tokens like Treasure
                 // fall back to the artifact zone since they have no type_line of their own.
-                const pseudoCard = stats 
-                    ? { isToken: true, p_t: stats } 
-                    : { type_line: 'Artifact' };
+                const pseudoCard = { isToken: true, p_t: stats || null, type_line: tokenFields(spec).type_line };
 
                 const newTokens = [];
                 for (let i = 0; i < quantity; i++) {
@@ -4490,6 +5252,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         p_t: stats || null,
                         colors: colors,
                         ability: ability || null,
+                        ...tokenFields(spec),
                         image_url: placeholderUrl,
                         isTokenPlaceholder: true, // marks this image as "not yet confirmed real" for the async patch below
                         isTapped: false,
@@ -4504,7 +5267,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 updateMyState({
                     battlefieldLower: [...(myState.battlefieldLower || []), ...newTokens]
                 });
-                logEvent(`erstellt ${quantity > 1 ? quantity + '× ' : ''}${name}${stats ? ' ' + stats : ''}-Token`);
+                const kwTxt = (newTokens[0]?.keywords || []).map(k => KW_DE[k] || k).join(', ');
+                logEvent(`erstellt ${quantity > 1 ? quantity + '× ' : ''}${name}${stats ? ' ' + stats : ''}-Token${kwTxt ? ` (${kwTxt})` : ''}`);
 
                 // Place tokens immediately with the placeholder image so the game never stalls waiting on a
                 // network request - then look up the real Scryfall art in the background and patch each
@@ -4941,14 +5705,20 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
 
             const declareAttackers = (attackers) => {
                 if (!attackers.length) return;
-                const newBF = (myState.battlefieldLower || []).map(c => {
+                // Verteidiger greifen nicht an; Wachsamkeit tappt nicht (Schlüsselwörter inkl. Token/Anhänge/Anthems)
+                const mineNow = myPermanents();
+                const atkStats = Object.fromEntries(attackers.map(a => { const live = mineNow.find(c => c.instanceId === a.card.instanceId) || a.card; return [a.card.instanceId, statsOf(live, mineNow)]; }));
+                const blockedDef = attackers.filter(a => atkStats[a.card.instanceId].keywords.includes('defender'));
+                if (blockedDef.length) { addToast(`🛡 ${blockedDef.map(a => cardName(a.card)).join(', ')}: Verteidiger kann nicht angreifen`, 'yellow'); attackers = attackers.filter(a => !blockedDef.includes(a)); if (!attackers.length) return; }
+                const tapIf = (arr) => (arr || []).map(c => {
                     const atk = attackers.find(a => a.card.instanceId === c.instanceId);
-                    return atk && !c.oracle_text?.toLowerCase().includes('vigilance') ? { ...c, isTapped: true } : c;
+                    return atk && !atkStats[c.instanceId].keywords.includes('vigilance') ? { ...c, isTapped: true } : c;
                 });
-                updateMyState({ battlefieldLower: newBF });
+                updateMyState({ battlefieldLower: tapIf(myState.battlefieldLower), battlefieldUpper: tapIf(myState.battlefieldUpper) });
                 const serialized = attackers.map(a => {
-                    // effektive Werte inkl. +1/+1-/-1/-1-Marker (beim Schaden wird zusätzlich der aktuelle Stand gelesen)
-                    const [p, t] = effectivePT(a.card);
+                    // effektive Werte inkl. Marker, Anhänge, Anthems, manueller Änderung (beim Schaden wird zusätzlich der aktuelle Stand gelesen)
+                    const st = atkStats[a.card.instanceId];
+                    const p = st.p, t = st.t;
                     return sanitize({
                         instanceId: a.card.instanceId,
                         name: a.card.name || '',
@@ -4957,6 +5727,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         toughness: String(t),
                         image_url: a.card.image_url || '',
                         oracle_text: a.card.oracle_text || null,
+                        keywords: st.keywords, kwc: true,
                         targetPlayerId: a.targetPlayerId || null
                     });
                 });
@@ -5019,8 +5790,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             };
 
             const resolveCombat = (damageAssign = {}, firstStrikeOnly = false) => {
-                const combat = lobbyState?.combat;
-                if (!combat) return;
+                const combat0 = lobbyState?.combat;
+                if (!combat0) return;
+                const combat = { ...combat0, attackers: (combat0.attackers || []).map(a => liveKwOf(a, combat0.attackerId)),
+                    blockerMap: Object.fromEntries(Object.entries(combat0.blockerMap || {}).map(([k, b]) => [k, b ? liveKwOf(b, b.blockerOwnerId) : b])) };
                 isResolvingCombatRef.current = true; // block auto-snap during resolution
                 let myDmg = 0;
                 const oppDamage = {};
@@ -5035,10 +5808,14 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 // Stärke/Widerstand zum Zeitpunkt des Schadens: Karte auf dem Spielfeld ihres Beherrschers (mit Markern),
                 // sonst die beim Erklären gespeicherten Werte
                 const livePT = (c, ownerId) => {
-                    const st = ownerId === user.uid ? myState : opponentStates[ownerId];
-                    const live = [...(st?.battlefieldLower || []), ...(st?.battlefieldUpper || [])].find(x => x.instanceId === c.instanceId);
-                    return live && hasPTData(live) ? effectivePT(live) : getPT(c);
+                    const perms = permsOf(ownerId);
+                    const live = perms.find(x => x.instanceId === c.instanceId);
+                    if (!live || !hasPTData(live)) return getPT(c);
+                    const s = statsOf(live, perms);
+                    return [s.p, s.t];
                 };
+                const playerHits = []; // { atk, amount, target } – Kampfschaden an Spielern (für Auslöser-Hinweise)
+                const blockerLife = {}; // Lebensverknüpfung der Blocker: Besitzer → Leben
                 const anyFS = (combat.attackers||[]).some(a => hasFirstStrike(a)) || Object.values(combat.blockerMap||{}).some(b => hasFirstStrike(b));
                 const dealsNow = (c) => !anyFS || (firstStrikeOnly ? hasFirstStrike(c) : (!hasFirstStrike(c) || hasDoubleStrike(c)));
                 const myFieldIds = new Set([...(myState.battlefieldLower||[]), ...(myState.battlefieldUpper||[])].map(c => c.instanceId));
@@ -5071,6 +5848,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     const applyDmgToTarget = (dmg) => {
                         if (!dmg || dmg <= 0) return;
                         if (lifelink) myLifeGained += dmg;
+                        if (!isPWTarget) playerHits.push({ atk, amount: dmg, target });
                         if (isPWTarget) {
                             pwDamage[target] = (pwDamage[target]||0) + dmg;
                         } else if (target && target !== user.uid) {
@@ -5084,7 +5862,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
 
                     if (blocker) {
                         const [blkP, blkT] = livePT(blocker, blocker.blockerOwnerId);
-                        const blkIndestructible = blocker.oracle_text?.toLowerCase().includes('indestructible');
+                        const blkIndestructible = kw(blocker, 'indestructible');
+                        const blkDeathtouch = kw(blocker, 'deathtouch');
                         const assignedToBlocker = !atkDeals || !blockerAlive ? 0 : ((damageAssign[atk.instanceId]?.[blocker.instanceId]) ?? atkP);
 
                         // Phyrexian Vindicator: damage to it is prevented and redirected
@@ -5122,7 +5901,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         // Does attacker die? Only if blocker's effective power >= attacker's toughness
                         const attackerOnMyField = [...(myState.battlefieldLower||[]), ...(myState.battlefieldUpper||[])]
                             .some(c => c.instanceId === atk.instanceId);
-                        if (blockerDealsDmgThisStep && dmgToAttacker >= atkT && atkT > 0 && !indestructible) {
+                        // Lebensverknüpfung: Schaden des Angreifers am Blocker bzw. des Blockers am Angreifer
+                        if (lifelink && dmgToBlocker > 0) myLifeGained += dmgToBlocker;
+                        if (blockerDealsDmgThisStep && dmgToAttacker > 0 && kw(blocker, 'lifelink') && blocker.blockerOwnerId) blockerLife[blocker.blockerOwnerId] = (blockerLife[blocker.blockerOwnerId] || 0) + dmgToAttacker;
+                        if (blockerDealsDmgThisStep && dmgToAttacker > 0 && (blkDeathtouch || dmgToAttacker >= atkT) && atkT > 0 && !indestructible) {
                             if (combat.attackerId === user.uid && attackerOnMyField) {
                                 myDeadIds.add(atk.instanceId);
                             } else if (combat.attackerId !== user.uid) {
@@ -5200,6 +5982,25 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 if (dmgReqsToAdd.length > 0) {
                     pushRoomRequest('damageRequests', dmgReqsToAdd);
                 }
+                // Lebensverknüpfung von Blockern: deren Beherrscher erhält Leben (bei Mitspielern nur „life“ per increment)
+                Object.entries(blockerLife).forEach(([uid, n]) => {
+                    if (n <= 0) return;
+                    if (uid === user.uid) return;
+                    updateDoc(doc(db, 'arena_rooms', roomId, 'game_state', uid), { life: increment(n) }).catch(() => {});
+                    addToast(`💚 ${getPlayerName(uid)}: Lebensverknüpfung +${n} Leben`, 'green');
+                });
+                // „Whenever ~ / a creature you control deals combat damage to a player“: Hinweise (mit „Ausführen“ bei einfachen Effekten)
+                if (playerHits.length && combat.attackerId === user.uid) {
+                    const mineNow = myPermanents();
+                    const stepTag = `${turnKey}:${firstStrikeOnly ? 'fs' : 'n'}:${Date.now()}`;
+                    const found = [];
+                    playerHits.forEach(h => {
+                        const live = mineNow.find(c => c.instanceId === h.atk.instanceId) || { ...h.atk };
+                        const who = h.target ? getPlayerName(h.target) : 'Gegner';
+                        found.push(...subjectHints({ re: /^whenever (.+?) deals? combat damage to (?:a player|an opponent|one or more players)\b/i, targets: [live], targetsMine: true, watchers: mineNow, reason: () => `${cardName(live)}: ${h.amount} Kampfschaden an ${who}`, keyPrefix: `cdmg:${stepTag}`, hostRe: /^whenever (?:equipped|enchanted) creature deals combat damage to (?:a player|an opponent)\b/i }));
+                    });
+                    pushHints(hintsToStack(found));
+                }
 
                 // Move my dead creatures + apply life changes in ONE transaction
                 if (myDeadIds.size > 0 || Object.keys(myUpdates).length > 0) {
@@ -5232,16 +6033,15 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             battlefieldUpper: bfUpper.filter(c => !myDeadIds.has(c.instanceId)),
                             graveyard: [...normalDead.map(cleanLeaving), ...cmdDead.map(cleanLeaving), ...shedGy, ...(data.graveyard || [])],
                             ...(cmdDead.length ? { cmdPending: [...(data.cmdPending || []), ...cmdDead.map(c => ({ instanceId: c.instanceId, name: cardName(c), zone: 'graveyard' }))] } : {}),
-                            ...myUpdates
+                            // Leben auf dem frischen Stand (Erst- und normaler Kampfschaden kurz nacheinander: kein veralteter Wert)
+                            ...('life' in myUpdates ? { life: (typeof data.life === 'number' ? data.life : myState.life) - myDmg + myLifeGained } : {})
                         });
-                        return { normalDead, enduringCards, undyingCards, persistCards, foreignDead, shedFalls };
+                        return { normalDead, enduringCards, undyingCards, persistCards, foreignDead, shedFalls, allDead };
                     }).then(result => {
                         (result?.shedFalls || []).forEach(f => pushRoomRequest('auraFallRequests', f));
                         (result?.foreignDead || []).forEach(c => returnToOwner(c, 'graveyard'));
-                        if (result?.normalDead?.length) {
-                            addToast(`💀 ${result.normalDead.map(c => c.name).join(', ')} → Friedhof`, 'red');
-                            result.normalDead.forEach(dead => { fireTriggers('dies', dead); fireTriggers('creature_dies', dead); });
-                        }
+                        if (result?.normalDead?.length) addToast(`💀 ${result.normalDead.map(c => c.name).join(', ')} → Friedhof`, 'red');
+                        if (result?.allDead?.length) announceDeaths(result.allDead);
                         if (result?.undyingCards?.length) addToast(`♻️ ${result.undyingCards.map(c=>c.name).join(', ')} kehrt zurück (Unsterblichkeit, +1/+1)`, 'blue');
                         if (result?.persistCards?.length) addToast(`♻️ ${result.persistCards.map(c=>c.name).join(', ')} kehrt zurück (Beharrlichkeit, -1/-1)`, 'purple');
                         if (result?.enduringCards?.length) addToast(`♾️ ${result.enduringCards.map(c => c.name).join(', ')} kehrt als Verzauberung zurück`, 'purple');
@@ -5271,6 +6071,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     Object.entries(oppDamage).forEach(([oppId, dmg]) => { if (dmg > 0) parts.push(`${getPlayerName(oppId)} erleidet ${dmg}`); });
                     if (myDmg > 0) parts.push(`${getPlayerName(user.uid)} erleidet ${myDmg}`);
                     if (myLifeGained > 0) parts.push(`+${myLifeGained} Leben (Lebensverknüpfung)`);
+                    Object.entries(blockerLife).forEach(([uid, n]) => { if (n > 0 && uid !== user.uid) parts.push(`${getPlayerName(uid)} +${n} Leben (Lebensverknüpfung)`); });
                     const allField = [...(myState.battlefieldLower || []), ...(myState.battlefieldUpper || []), ...opponentIds.flatMap(id => [...(opponentStates[id]?.battlefieldLower || []), ...(opponentStates[id]?.battlefieldUpper || [])])];
                     const deadIds = new Set([...myDeadIds, ...Object.values(oppDeadIds).flatMap(x => [...x])]);
                     const dead = allField.filter(c => deadIds.has(c.instanceId));
@@ -5301,10 +6102,16 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             }).catch(err => addToast(`❌ Kampf konnte nicht beendet werden: ${err.message}`, 'red'));
             const endCombat = () => { finishCombat(); setPendingAttackers([]); setPendingBlocker(null); };
 
-            const assignBlock = (blockerCard, attackerCard) => {
+            const assignBlock = (blockerCard0, attackerCard) => {
                 const current = lobbyState?.combat;
                 if (!current) return;
-                const [bp, bt] = effectivePT(blockerCard);
+                const mineNow = myPermanents();
+                const blockerCard = mineNow.find(c => c.instanceId === blockerCard0.instanceId) || blockerCard0;
+                const bs = statsOf(blockerCard, mineNow);
+                const bp = bs.p, bt = bs.t;
+                // Fliegend/Reichweite prüfen (Angreifer mit gespeicherten Schlüsselwörtern); Bedrohlich nur als Warnung
+                if (!canLegallyBlock(attackerCard, { ...blockerCard, keywords: bs.keywords, kwc: true })) { addToast(`❌ ${cardName(blockerCard)} kann ${attackerCard.name} nicht blocken (Fliegend – nur mit Fliegend/Reichweite)`, 'red'); return; }
+                if (hasMenace(attackerCard)) addToast(`⚠️ ${attackerCard.name} ist bedrohlich – braucht mindestens 2 Blocker (hier ist nur einer möglich, bitte am Tisch klären)`, 'yellow');
                 const entry = sanitize({
                     instanceId: blockerCard.instanceId, name: blockerCard.name,
                     p_t: bp || bt || blockerCard.p_t ? `${bp}/${bt}` : null,
@@ -5312,6 +6119,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     toughness: String(bt),
                     oracle_text: blockerCard.oracle_text || null,
                     image_url: blockerCard.image_url || null,
+                    keywords: bs.keywords, kwc: true,
                     blockerOwnerId: user.uid
                 });
                 const blockerMap = sanitize({ ...(current.blockerMap || {}), [attackerCard.instanceId]: entry });
@@ -5386,17 +6194,35 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     { label: '📑 Kopie als Token erstellen', action: () => createTokenCopy(card) },
                     { label: '📑 Kopie für Spieler …', submenu: seatsAll.map((uid, i) => ({ label: uid === user.uid ? `Spieler ${i + 1} (du)` : `Spieler ${i + 1} – ${getPlayerName(uid)}`, action: () => createTokenCopy(card, uid) })) },
                 ];
-                if (zone === 'opp_bf') return copyOptions;
+                // „Token erstellen…“ für jede Karte: Fenster vorbefüllt aus dem Regeltext (mehrere Treffer → Auswahl), sonst Name/Farben der Karte
+                const presets = tokenPresetsFor(card);
+                const openPreset = (pr) => { setTokenPreset(pr); setTokenModalOpen(true); };
+                const tokenOptions = [
+                    presets.length > 1
+                        ? { label: '🪙 Token erstellen…', submenu: presets.map(pr => ({ label: presetLabel(pr), action: () => openPreset(pr) })) }
+                        : { label: '🪙 Token erstellen…', action: () => openPreset(presets[0]) },
+                    ...(canMakeTokens && parsedTokens.length ? [{ label: '🪙 Token für Spieler …', submenu: tokenSubmenu }] : []),
+                ];
+                if (zone === 'opp_bf') return [...tokenOptions, ...copyOptions];
                 let options = [];
-                if (zone !== 'stack') {
+                // Zyklen (Handkarten)
+                if (zone === 'hand') parseCycling(card).forEach(cyc => options.push({ label: `♻ ${cyc.label} ${cyc.cost}`, action: () => cycleCard(card, cyc) }));
+                const isOnBf = zone === 'battlefieldLower' || zone === 'battlefieldUpper';
+                const attKind = cardMenu?.isAttachment ? ((cardMenu.hostCard?.attachments || []).find(a => a.instanceId === card.instanceId)?.kind || null) : null;
+                if (isOnBf && !cardMenu?.isAttachment) {
                     options.push({ label: 'Marker legen', submenu: placeCounterSubmenu });
                     if (hasCounters) {
                         options.push({ label: 'Marker entfernen', submenu: removeCounterSubmenu });
                     }
                 }
-                if (canMakeTokens) {
-                    options.push({ label: 'Token erstellen', submenu: tokenSubmenu });
+                // Ausrüsten (lose oder schon angelegt: neu ausrüsten), Ablegen
+                if (isOnBf && isEquipmentCard(card) && (!cardMenu?.isAttachment || attKind === 'equipment')) {
+                    const cost = equipCostOf(card);
+                    options.push({ label: `⚔ Ausrüsten${cost ? ` (${cost})` : ''}`, action: () => startEquipTargeting(card, zone) });
+                    if (attKind === 'equipment') options.push({ label: '⤓ Ablegen', action: () => unequip(card.instanceId) });
                 }
+                if (isOnBf && !cardMenu?.isAttachment && (isCreatureLike(card) || card.isCrewed)) options.push({ label: '± Stärke/Widerstand anpassen…', action: () => openPtEdit(card, zone) });
+                options.push(...tokenOptions);
 
                 // Fetch land ability — only show when the card is on MY battlefield and has a parseable fetch ability
                 if ((zone === 'battlefieldLower' || zone === 'battlefieldUpper') && isLand(card)) {
@@ -5421,7 +6247,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         options.push({ label, action: () => !card.isCrewed && activateCrew(card, zone), disabled: card.isCrewed });
                     }
                 }
-                const isCreature = zone !== 'stack' && (/\bCreature\b/i.test(card.type_line || '') || (card.isToken && card.p_t));
+                const isCreature = zone !== 'stack' && zone !== 'hand' && (/\bCreature\b/i.test(card.type_line || '') || (card.isToken && card.p_t));
                 const ringEmblem = myEmblems.find(e => e.name === 'The Ring');
                 if (isCreature && ringEmblem) {
                     const isCurrentBearer = ringEmblem.ringBearerInstanceId === card.instanceId;
@@ -5535,12 +6361,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 }
 
                 // Fire dies triggers when a creature goes to GY from battlefield
-                if (toZone === 'graveyard' && wasOnBattlefield && isCreatureLike(frontFace(card))) {
-                    setTimeout(() => {
-                        fireTriggers('dies', card);
-                        fireTriggers('creature_dies', card);
-                    }, 50);
-                }
+                if (toZone === 'graveyard' && wasOnBattlefield && isCreatureLike(frontFace(original))) announceDeaths([original]);
             };
 
             // ── COMMANDER: Commander-Zone oder Zielzone? (Regel 903.9a/b) ─────────────
@@ -5863,7 +6684,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     const stripped = (myState[hostZone] || []).map(c => 
                         c.instanceId === hostCard.instanceId ? { ...c, attachments: (c.attachments || []).filter(a => a.instanceId !== draggedCard.card.instanceId) } : c
                     );
-                    const freedCard = { ...draggedCard.card, isTapped: false, x, y };
+                    const freedCard = { ...draggedCard.card, isTapped: !!draggedCard.hostInfo.attachment?.isTapped, x, y };
                     const updates = { [hostZone]: stripped };
                     const targetKey = targetBattlefield === 'upper' ? 'battlefieldUpper' : 'battlefieldLower';
                     updates[targetKey] = [...(updates[targetKey] || myState[targetKey] || []), freedCard];
@@ -5949,6 +6770,19 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     if (owner) chooseAuraTarget(card, zone, owner);
                     return true;
                 };
+                // Klick auf die Karte (auch auf P/T-Abzeichen und Schlüsselwort-Chips, die für ihre Tooltips Mausereignisse brauchen)
+                const cardClick = (e) => {
+                    if (auraClick(e)) return;
+                    if (!isMine) return;
+                    if (combatState?.phase === 'attacking' && combatState.attackerId === user.uid && isCreatureLike(card) && !card.isTapped) {
+                        toggleAttacker(card);
+                    } else if (combatState?.phase === 'blocking' && combatState.attackerId !== user.uid && isCreatureLike(card)) {
+                        // Toggle as pending blocker
+                        setPendingBlocker(prev => prev?.instanceId === card.instanceId ? null : card);
+                    } else {
+                        toggleTap(card.instanceId, zone, e);
+                    }
+                };
                 return (
                     <div 
                         key={card.instanceId} 
@@ -5990,12 +6824,15 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             setCardMenu({ x: e.clientX, y: e.clientY, card, zone: isMine ? zone : 'opp_bf' });
                         }}
                     >
-                        {/* Equipment stacked above the host - offset up so the host's bottom edge still peeks out */}
+                        {/* Ausrüstung: auf meiner Hälfte unter dem Träger (nach den Auren) – darüber läge sie unter der Phasenleiste und
+                            wäre nicht anklickbar; auf der gespiegelten Gegnerhälfte wie bisher darüber (Richtung Länderreihe). */}
                         {equipmentAttachments.map((a, i) => (
                             <div 
                                 key={a.instanceId}
                                 className="absolute cursor-pointer"
-                                style={{ top: -ATTACH_OFFSET * (equipmentAttachments.length - i), left: 0, zIndex: 5 + i }}
+                                style={geom?.mirrored
+                                    ? { top: -ATTACH_OFFSET * (equipmentAttachments.length - i), left: 0, zIndex: 5 + i }
+                                    : { top: ATTACH_OFFSET * (auraAttachments.length + i + 1), left: 0, zIndex: 3 - auraAttachments.length - i }}
                                 draggable={isMine}
                                 onDragStart={(e) => { if (isMine) { e.stopPropagation(); handleDragStart(e, a.card, `${zone}_attachment`, { hostCard: card, hostZone: zone, attachment: a }); } }}
                                 onContextMenu={(e) => {
@@ -6034,26 +6871,16 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 👑
                             </div>
                         )}
-                        <div className="relative group/bfcard">
+                        <div className="relative group/bfcard" title={isMine && combatState?.phase === 'attacking' && combatState.attackerId === user.uid && isCreatureLike(card) && statsOf(card, myPermanents()).keywords.includes('defender') ? 'Verteidiger – kann nicht angreifen' : undefined}>
                             <CardImage 
                                 src={card.image_url} 
                                 className={`w-[90px] h-[120px] card-shadow ${card.isTapped ? 'tapped' : 'untapped'}
-                                    ${isMine && pendingAttackers.find(a=>a.card.instanceId===card.instanceId) ? 'border-4 border-red-500 brightness-110' : ''}
-                                    ${isMine && combatState?.phase==='blocking' && pendingBlocker?.instanceId===card.instanceId ? 'border-4 border-yellow-400 brightness-110' : ''}
+                                    ${isMine && combatState?.phase === 'attacking' && combatState.attackerId === user.uid && isCreatureLike(card) && statsOf(card, myPermanents()).keywords.includes('defender') ? 'opacity-50' : ''}
+                                    ${isMine && pendingAttackers.find(a=>a.card.instanceId===card.instanceId) ? 'border-4 border-solid border-red-500 brightness-110' : ''}
+                                    ${isMine && combatState?.phase==='blocking' && pendingBlocker?.instanceId===card.instanceId ? 'border-4 border-solid border-yellow-400 brightness-110' : ''}
                                 `}
                                 style={{ zIndex: 4 }}
-                                onClick={(e) => {
-                                    if (auraClick(e)) return;
-                                    if (!isMine) return;
-                                    if (combatState?.phase === 'attacking' && combatState.attackerId === user.uid && isCreatureLike(card) && !card.isTapped) {
-                                        toggleAttacker(card);
-                                    } else if (combatState?.phase === 'blocking' && combatState.attackerId !== user.uid && isCreatureLike(card)) {
-                                        // Toggle as pending blocker
-                                        setPendingBlocker(prev => prev?.instanceId === card.instanceId ? null : card);
-                                    } else {
-                                        toggleTap(card.instanceId, zone, e);
-                                    }
-                                }}
+                                onClick={cardClick}
                                 onMouseEnter={() => setHoveredCard(previewOf(card))}
                                 onMouseLeave={() => setHoveredCard(null)}
                             />
@@ -6069,33 +6896,42 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 >🔍 Suchen</button>
                             )}
                         </div>
-                        {/* P/T badge — shown on all creatures, tokens, and Vehicles (only when crewed) */}
+                        {/* P/T-Abzeichen (Kreaturen, Token, bemannte Fahrzeuge): effektive Werte – grün erhöht, rot gesenkt, Aufschlüsselung im Tooltip.
+                            Darunter links die Schlüsselwort-Chips (eigene + verliehene, verliehene grün umrandet). */}
                         {(() => {
                             const isVehicle = /\bVehicle\b/i.test(card.type_line || '');
                             const isCreature = isCreatureLike(card);
                             const showPT = isCreature || (isVehicle && card.isCrewed);
                             if (!showPT) return null;
-                            const [p, t] = getPT(card);
-                            if (p === 0 && t === 0 && !card.power && !card.toughness && !card.p_t) return null; // skip if truly no PT data
-                            // Add +1/+1 counters and subtract -1/-1 counters
-                            const plus = (card.counters || []).filter(c => c.type === '+1/+1').reduce((s, c) => s + c.count, 0);
-                            const minus = (card.counters || []).filter(c => c.type === '-1/-1').reduce((s, c) => s + c.count, 0);
-                            const dispP = p + plus - minus;
-                            const dispT = t + plus - minus;
-                            const isDamaged = dispT <= 0;
+                            const st = statsOf(card, isMine ? myPermanents() : permsOf(controllerOf(card.instanceId)));
+                            const hasData = !(st.baseP === 0 && st.baseT === 0 && !card.power && !card.toughness && !card.p_t);
+                            const isDamaged = st.t <= 0;
+                            const up = st.p > st.baseP || st.t > st.baseT, down = st.p < st.baseP || st.t < st.baseT;
+                            const col = isDamaged ? '#fca5a5' : up && down ? '#fde68a' : up ? '#86efac' : down ? '#fca5a5' : 'white';
+                            const bord = isDamaged ? '#ef4444' : up && !down ? 'rgba(134,239,172,0.8)' : down && !up ? 'rgba(252,165,165,0.8)' : up && down ? 'rgba(253,230,138,0.8)' : 'rgba(255,255,255,0.25)';
                             return (
-                                <div style={{
-                                    position: 'absolute', bottom: 3, right: 4,
-                                    background: isDamaged ? '#7f1d1d' : 'rgba(0,0,0,0.82)',
-                                    border: `1px solid ${isDamaged ? '#ef4444' : 'rgba(255,255,255,0.25)'}`,
-                                    borderRadius: 4, padding: '1px 5px',
-                                    color: isDamaged ? '#fca5a5' : 'white',
-                                    fontSize: 11, fontWeight: 'bold', lineHeight: 1.3,
-                                    pointerEvents: 'none', zIndex: 5,
-                                    textShadow: '0 1px 3px rgba(0,0,0,0.9)',
-                                }}>
-                                    {dispP}/{dispT}
-                                </div>
+                                <>
+                                    {hasData && (
+                                        <div data-testid="pt-badge" data-pt={`${st.p}/${st.t}`} data-pt-state={up && down ? 'mixed' : up ? 'up' : down ? 'down' : 'base'} title={statsTitle(st)} onClick={cardClick} style={{
+                                            position: 'absolute', bottom: 3, right: 4,
+                                            background: isDamaged ? '#7f1d1d' : 'rgba(0,0,0,0.82)',
+                                            border: `1px solid ${bord}`,
+                                            borderRadius: 4, padding: '1px 5px',
+                                            color: col,
+                                            fontSize: 11, fontWeight: 'bold', lineHeight: 1.3,
+                                            zIndex: 5, cursor: 'help',
+                                            textShadow: '0 1px 3px rgba(0,0,0,0.9)',
+                                        }}>{st.p}/{st.t}</div>
+                                    )}
+                                    {st.keywords.length > 0 && (
+                                        <div data-testid="kw-chips" onClick={cardClick} style={{ position: 'absolute', left: 3, bottom: 3, maxWidth: 52, display: 'flex', flexWrap: 'wrap-reverse', gap: 1, zIndex: 5 }}>
+                                            {st.keywords.map(k => (
+                                                <span key={k} data-kw={k} title={`${KW_DE[k] || k}${st.granted[k] ? ` (durch ${st.granted[k]})` : ''}`}
+                                                    style={{ background: 'rgba(13,12,10,0.9)', border: `1px solid ${st.granted[k] ? 'rgba(134,239,172,0.85)' : 'rgba(212,180,106,0.7)'}`, color: st.granted[k] ? '#bbf7d0' : '#f1e6c8', fontSize: 9, fontWeight: 'bold', lineHeight: 1.15, padding: '0 2px', borderRadius: 3, cursor: 'help', whiteSpace: 'nowrap' }}>{KW_SHORT[k] || k}</span>
+                                            ))}
+                                        </div>
+                                    )}
+                                </>
                             );
                         })()}
                         {/* Auras stacked below the host - offset down so the host's top edge/name stays visible.
@@ -6132,7 +6968,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // Aktionen für die Tastenkürzel – exakt dieselben Wege und Sperren wie die Buttons.
             kbRef.current = {
                 toggleLog: () => setLogOpen(v => !v),
-                escape: () => { if (auraTarget) placeAuraLoose(); setCounterPick(null); setShowKeys(false); setMyMenuPos(null); setCardMenu(null); setLibraryMenu(null); setCmdDmgOpen(false); setManaChoice(null); setViewingZone(null); setTopCardView(null); },
+                escape: () => { if (auraTarget) placeAuraLoose(); if (libView) closeLibView(libView.shuffle); setPtEdit(null); setCounterPick(null); setShowKeys(false); setMyMenuPos(null); setCardMenu(null); setLibraryMenu(null); setCmdDmgOpen(false); setManaChoice(null); setViewingZone(null); setTopCardView(null); },
                 toggleHelp: () => setShowKeys(v => !v),
                 space: () => {
                     // Während der Aura-Zielwahl nichts weiterschalten (Esc legt die Aura ohne Ziel ab)
@@ -6189,8 +7025,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     {auraTarget && ReactDOM.createPortal(
                         <div data-testid="aura-banner" className="bg-gray-950/95 border-solid border border-yellow-500 rounded-xl shadow-2xl flex items-center gap-3"
                             style={{ position: 'fixed', left: '50%', top: 10, transform: 'translateX(-50%)', zIndex: 9500, padding: '8px 14px', color: '#ece4cf', fontSize: 13 }}>
-                            <span>✨ Wähle, was <b className="text-yellow-300">{cardName(auraTarget.aura)}</b> verzaubert <span className="text-gray-400" style={{ fontSize: 11 }}>({auraTarget.enchant?.label || 'creature'})</span></span>
-                            <button onClick={() => placeAuraLoose()} title="Ohne Ziel ablegen (Esc)" className="bg-gray-700 hover:bg-gray-600 text-white text-xs font-bold px-3 py-1 rounded border-0 cursor-pointer">Ohne Ziel ablegen</button>
+                            {auraTarget.equip
+                                ? <span>⚔ Wähle, was <b className="text-yellow-300">{cardName(auraTarget.aura)}</b> ausrüstet <span className="text-gray-400" style={{ fontSize: 11 }}>({auraTarget.enchant?.label}{equipCostOf(auraTarget.aura) ? ` · Kosten ${equipCostOf(auraTarget.aura)}` : ''})</span></span>
+                                : <span>✨ Wähle, was <b className="text-yellow-300">{cardName(auraTarget.aura)}</b> verzaubert <span className="text-gray-400" style={{ fontSize: 11 }}>({auraTarget.enchant?.label || 'creature'})</span></span>}
+                            <button onClick={() => placeAuraLoose()} title={auraTarget.equip ? 'Abbrechen (Esc)' : 'Ohne Ziel ablegen (Esc)'} className="bg-gray-700 hover:bg-gray-600 text-white text-xs font-bold px-3 py-1 rounded border-0 cursor-pointer">{auraTarget.equip ? 'Abbrechen' : 'Ohne Ziel ablegen'}</button>
                         </div>,
                         (document.getElementById('arena-portal') || document.body)
                     )}
@@ -6320,8 +7158,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     {combatState?.phase === 'blocking' && combatState.attackerId !== user.uid && (
                         <CombatOverlay mode="blocking"
                             attackers={combatState.attackers||[]}
-                            myCreatures={[...(myState.battlefieldLower||[]),...(myState.battlefieldUpper||[])].filter(c=>isCreatureLike(c))}
-                            pendingBlocker={pendingBlocker}
+                            myCreatures={[...(myState.battlefieldLower||[]),...(myState.battlefieldUpper||[])].filter(c=>isCreatureLike(c)).map(withStats)}
+                            pendingBlocker={pendingBlocker ? withStats(pendingBlocker) : null}
                             onToggleBlocker={(c) => setPendingBlocker(prev => prev?.instanceId === c.instanceId ? null : c)}
                             onAssignBlock={assignBlock}
                             onPassPriority={passPriority}
@@ -6334,12 +7172,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     )}
                     {combatState?.phase === 'resolving' && combatState.attackerId === user.uid && (!phase || curStep === 'combat_damage') && (
                         <CombatOverlay mode="resolving"
-                            attackers={combatState.attackers||[]}
+                            attackers={(combatState.attackers||[]).map(a => liveKwOf(a, combatState.attackerId))}
                             onResolveCombat={resolveCombat}
-                            livePT={(c) => { const w = findOnBattlefield(c.instanceId); return w && hasPTData(w.card) ? effectivePT(w.card) : getPT(c); }}
+                            livePT={(c) => { const w = findOnBattlefield(c.instanceId); if (!w || !hasPTData(w.card)) return getPT(c); const st = statsOf(w.card, permsOf(w.playerId)); return [st.p, st.t]; }}
                             onEndCombat={endCombat}
                             opponentNames={Object.fromEntries(seatedOpponentIds.map(id => [id, getPlayerName(id)]))}
-                            blockerMap={combatState?.blockerMap}
+                            blockerMap={Object.fromEntries(Object.entries(combatState?.blockerMap || {}).map(([k, b]) => [k, b ? liveKwOf(b, b.blockerOwnerId) : b]))}
                             combatState={{ ...combatState, myUid: user.uid }}
                             getPlayerName={getPlayerName}
                         />
@@ -6508,11 +7346,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         it's the only one that can be resolved right now. Anything underneath (a reactive
                         response was cast in response to it, or it's simply older) has to wait its turn,
                         exactly like a real Magic stack. */}
-                    {/* Zentrieren per style: Tailwinds translate-Klassen wirken im Spieltisch nicht (kein @tailwind base) */}
+                    {/* Zentrieren per style (unabhängig von Tailwinds translate-Klassen). Im Schadensschritt über dem Kampffenster
+                        (z 500): Auslöser wie „wird geblockt“ liegen dann auf dem Stack und müssen vor dem Schaden auflösbar sein. */}
                     {allStackCards.length > 0 && (
-                        <div data-testid="stack-panel" style={{ transform: 'translate(-50%, -50%)' }} className="fixed top-1/2 left-1/2 z-[90] bg-gray-900/95 border-2 border-purple-500/60 rounded-xl shadow-2xl p-4 max-w-[95vw] max-h-[85vh] overflow-y-auto">
+                        <div data-testid="stack-panel" style={{ transform: 'translate(-50%, -50%)', ...(combatState?.phase === 'resolving' ? { zIndex: 520 } : {}) }} className="fixed top-1/2 left-1/2 z-[90] bg-gray-900/95 border-2 border-purple-500/60 rounded-xl shadow-2xl p-4 max-w-[95vw] max-h-[85vh] overflow-y-auto">
                             <h4 className="text-purple-300 text-xs font-bold uppercase tracking-wide mb-3 text-center">
-                                Stack {allStackCards.length > 1 ? `(${allStackCards.length} - resolve top first)` : ''}
+                                Stack {allStackCards.length > 1 ? `(${allStackCards.length} – oberster zuerst)` : ''}
                             </h4>
                             <div className="flex flex-col items-center gap-2">
                                 {allStackCards.map((entry, index) => {
@@ -6671,7 +7510,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     })()}
                     <TokenModal 
                         isOpen={isTokenModalOpen} 
-                        onClose={() => setTokenModalOpen(false)} 
+                        preset={tokenPreset}
+                        onClose={() => { setTokenModalOpen(false); setTokenPreset(null); }} 
                         onCreate={(targetPlayerId, tokenSpec) => requestTokenForPlayer(targetPlayerId, tokenSpec)}
                         seatedPlayers={allPlayersSeated}
                         getPlayerName={getPlayerName}
@@ -6693,10 +7533,11 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 { label: 'Oberste Karte ansehen', action: () => { if(myState.library.length>0) setTopCardView(myState.library[0]); } },
                                 { label: 'Hellsicht …', submenu: [1,2,3,4,5,7,10].map(n => ({ label: `Hellsicht ${n}`, action: () => { openLibraryAction('scry', n); setLibraryMenu(null); } })) },
                                 { label: 'Überwachen …', submenu: [1,2,3,4,5,7,10].map(n => ({ label: `Überwachen ${n}`, action: () => { openLibraryAction('surveil', n); setLibraryMenu(null); } })) },
-                                { label: 'Oberste X ansehen …', submenu: [2,3,4,5,6,7,10,15].map(n => ({ label: `Oberste ${n} ansehen`, action: () => { openLibraryAction('look', n); setLibraryMenu(null); } })) },
+                                { label: 'Oberste X ansehen …', submenu: [1,2,3,4,5,6,7,10].map(n => ({ label: `Oberste ${n} ansehen`, action: () => { openLibraryTop(n); setLibraryMenu(null); } })) },
+                                { label: '🔍 Karten aus dem Deck holen …', action: openLibrarySearch },
                                 { label: 'Karten millen …', action: () => { setLibraryMenu(null); setMillPrompt({ n: 1 }); } },
                                 { label: 'Bibliothek mischen', action: shuffleLibrary },
-                                { label: 'Ganze Bibliothek ansehen', action: () => setViewingZone('library') }
+                                { label: 'Ganze Bibliothek ansehen', action: () => setLibView({ mode: 'search', title: 'Bibliothek', shuffle: false }) }
                             ]} 
                         />
                     )}
@@ -6718,6 +7559,51 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             </form>
                         </Modal>
                     )}
+
+                    {libView && (
+                        <LibraryModal view={libView} library={myState.library || []} onAction={libAction} onClose={closeLibView} onHover={setHoveredCard}
+                            onShuffleChange={(v) => setLibView(lv => lv ? { ...lv, shuffle: v } : lv)} />
+                    )}
+
+                    {ptEdit && (() => {
+                        const live = myPermanents().find(c => c.instanceId === ptEdit.card.instanceId) || ptEdit.card;
+                        const cur = statsOf(live, myPermanents());
+                        const stored = (eot) => eot ? (live.ptModEot && live.ptModEot.key === turnKey ? live.ptModEot : { p: 0, t: 0 }) : (live.ptMod || { p: 0, t: 0 });
+                        // Vorschau: aktueller Wert ohne die gerade bearbeitete Änderung + neue Eingabe
+                        const old = stored(ptEdit.eot);
+                        const pv = cur.p - (Number(old.p) || 0) + (parseInt(ptEdit.p, 10) || 0), tv = cur.t - (Number(old.t) || 0) + (parseInt(ptEdit.t, 10) || 0);
+                        const stepBtn = 'w-8 h-8 rounded-full bg-gray-700 hover:bg-gray-600 text-white font-bold border-0 cursor-pointer';
+                        const row = (key, label) => (
+                            <div className="flex items-center gap-2">
+                                <span className="w-24 text-gray-300 text-sm">{label}</span>
+                                <button type="button" data-testid={`pt-${key}-minus`} className={stepBtn} onClick={() => setPtEdit(pe => ({ ...pe, [key]: (parseInt(pe[key], 10) || 0) - 1 }))}>−</button>
+                                <input data-testid={`pt-${key}`} type="number" value={ptEdit[key]} onChange={e => setPtEdit(pe => ({ ...pe, [key]: e.target.value }))}
+                                    className="w-16 text-center text-lg font-bold bg-gray-900 text-yellow-300 border-solid border border-yellow-700/70 rounded px-1 py-0.5" />
+                                <button type="button" data-testid={`pt-${key}-plus`} className={stepBtn} onClick={() => setPtEdit(pe => ({ ...pe, [key]: (parseInt(pe[key], 10) || 0) + 1 }))}>+</button>
+                            </div>
+                        );
+                        return (
+                            <Modal isOpen={true} onClose={() => setPtEdit(null)} title={`Stärke/Widerstand: ${cardName(live)}`}>
+                                <form data-testid="pt-modal" className="flex flex-col items-center gap-3" onSubmit={(e) => { e.preventDefault(); savePtEdit(ptEdit); }}>
+                                    <p className="text-gray-400 text-sm m-0">Grundwerte {cur.baseP}/{cur.baseT} · jetzt {cur.p}/{cur.t} → <b className="text-yellow-300" data-testid="pt-preview">{pv}/{tv}</b></p>
+                                    {row('p', 'Stärke ±')}
+                                    {row('t', 'Widerstand ±')}
+                                    <div className="flex gap-4 text-sm text-gray-200">
+                                        {[[true, 'bis Zugende'], [false, 'dauerhaft']].map(([v, l]) => (
+                                            <label key={l} className="flex items-center gap-1.5 cursor-pointer">
+                                                <input type="radio" name="pt-dur" data-testid={v ? 'pt-eot' : 'pt-perm'} checked={ptEdit.eot === v} onChange={() => { const st = stored(v); setPtEdit(pe => ({ ...pe, eot: v, p: Number(st.p) || 0, t: Number(st.t) || 0 })); }} /> {l}
+                                            </label>
+                                        ))}
+                                    </div>
+                                    <div className="flex gap-3">
+                                        <button type="button" onClick={() => setPtEdit(null)} className="bg-gray-600 hover:bg-gray-500 px-4 py-2 rounded text-white border-0">Abbrechen</button>
+                                        {(live.ptMod || live.ptModEot) && <button type="button" data-testid="pt-reset" onClick={() => savePtEdit(ptEdit, true)} className="bg-red-800 hover:bg-red-700 px-4 py-2 rounded text-white border-0">Zurücksetzen</button>}
+                                        <button type="submit" data-testid="pt-save" className="bg-yellow-600 hover:bg-yellow-500 px-4 py-2 rounded text-gray-950 font-bold border-0">Übernehmen</button>
+                                    </div>
+                                </form>
+                            </Modal>
+                        );
+                    })()}
 
                     {topCardView && (
                         <Modal isOpen={true} onClose={() => setTopCardView(null)} title="Oben auf die Bibliothek">
@@ -6753,6 +7639,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 <div className="grid grid-cols-4 gap-4" data-testid="zone-viewer" data-zone-name={zoneName}>
                                     {cards.map((card, idx) => (
                                         <div key={card.instanceId || idx} className="relative group" data-card-name={cardName(card)}
+                                            onContextMenu={(e) => { e.preventDefault(); setHoveredCard(null); setCardMenu({ x: e.clientX, y: e.clientY, card, zone: isOpp ? 'opp_bf' : zoneName }); }}
                                             onMouseEnter={() => setHoveredCard(previewOf(card))} onMouseLeave={() => setHoveredCard(null)}>
                                             <img src={card.image_url} alt={cardName(card)} className="w-full rounded-lg shadow-lg" style={{ minHeight: 60, background: '#1f2937' }} />
                                             {!card.image_url && <div className="absolute inset-x-0 top-2 text-center text-[11px] text-gray-300 px-1">{cardName(card)}</div>}
@@ -6922,8 +7809,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                     key={card.instanceId}
                                                     draggable
                                                     onDragStart={(e) => handleDragStart(e, card, 'hand')}
+                                                    onContextMenu={(e) => { e.preventDefault(); setHoveredCard(null); setCardMenu({ x: e.clientX, y: e.clientY, card, zone: 'hand' }); }}
                                                     className="relative group/handcard cursor-pointer flex-shrink-0"
                                                 >
+                                                    {parseCycling(card).slice(0, 2).map((cyc, ci) => (
+                                                        <button key={ci} data-testid="cycle-btn"
+                                                            onClick={(e) => { e.stopPropagation(); setHoveredCard(null); cycleCard(card, cyc); }}
+                                                            className="absolute inset-x-1 bg-sky-800 hover:bg-sky-700 text-white text-[9px] font-bold py-0.5 rounded opacity-0 group-hover/handcard:opacity-100 touch-show transition-opacity shadow-lg truncate z-10"
+                                                            style={{ top: 4 + ci * 18 }}
+                                                            title={cyc.search ? `${cyc.label} ${cyc.cost}: abwerfen und ${cycleSearchLabel(cyc.search)} aus der Bibliothek suchen` : `${cyc.label} ${cyc.cost}: abwerfen und 1 Karte ziehen`}
+                                                        >♻ {cyc.label} {cyc.cost}</button>
+                                                    ))}
                                                     <CardImage
                                                         src={card.image_url}
                                                         style={{ width: 'calc((18vh - 8px) * 0.714)', height: 'calc(18vh - 8px)' }}
