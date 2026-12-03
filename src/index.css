@@ -570,3 +570,10 @@ body.native header { padding-top: max(10px, env(safe-area-inset-top)); }
 .move-mini { position: relative; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); font-weight: 700; flex-shrink: 0; }
 .move-mini select { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
 .tile .move-mini { position: absolute; bottom: 34px; left: 8%; background: rgba(0,0,0,.75); }
+
+/* Kartenansicht: Cardmarket-Preis + Direktlink zum günstigsten DE-NM-Angebot */
+.cm-price { border: 1px solid var(--line, rgba(212,180,106,.35)); border-radius: 8px; padding: 8px 10px; margin: 8px 0; display: grid; gap: 6px; }
+.cm-price-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.cm-price-row b { font-size: 1.15em; }
+.cm-price-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.cm-price .cm-link { opacity: .8; }

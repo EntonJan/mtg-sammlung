@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { FINISH_LABEL, cardmarketUrl, unitPrice, euro } from '../util'
+import { FINISH_LABEL, cardmarketUrl, cardmarketBestUrl, unitPrice, euro } from '../util'
 import Mana from './Mana'
 import { deckIcon, deckLabel, heldEntries, targetGroups } from '../konsole'
 
@@ -49,9 +49,27 @@ export default function CardDetail({ card, entries, decks, cards, onChange, onMo
           {deName && deName !== card.name && <p className="de-name">🇩🇪 {deName}</p>}
           <p className="muted">{card.type}</p>
           <p className="oracle">{card.text}</p>
-          <p className="small">
-            <a className="cm-link" href={cardmarketUrl(card)} target="_blank" rel="noreferrer">Auf Cardmarket ansehen / verkaufen ↗</a>
-          </p>
+          <div className="cm-price">
+            <div className="cm-price-row">
+              <span className="muted small">Cardmarket-Trend · {card.set} #{card.num}</span>
+              <b>{card.eur != null ? euro(card.eur) : '–'}</b>
+              {card.eurFoil != null && <span className="small">Foil <b>{euro(card.eurFoil)}</b></span>}
+            </div>
+            {cardmarketBestUrl(card) ? (
+              <div className="cm-price-btns">
+                <a className="btn small primary" href={cardmarketBestUrl(card)} target="_blank" rel="noreferrer"
+                  title="Öffnet genau dieses Printing auf Cardmarket: Verkäufer aus Deutschland, Near Mint oder besser – das günstigste Angebot steht oben">
+                  Günstigstes Angebot · DE · NM ↗</a>
+                {card.eurFoil != null && (
+                  <a className="btn small" href={cardmarketBestUrl(card, true)} target="_blank" rel="noreferrer"
+                    title="Wie links, nur Foil-Angebote">Foil · DE · NM ↗</a>
+                )}
+              </div>
+            ) : (
+              <p className="muted small">Für dieses Printing kennt Scryfall keine Cardmarket-Produktseite.</p>
+            )}
+            <p className="small"><a className="cm-link" href={cardmarketUrl(card)} target="_blank" rel="noreferrer">Auf Cardmarket ansehen / verkaufen ↗</a></p>
+          </div>
           <p className="muted small">
             Commander: {card.legalCmd === 'legal' ? 'legal' : card.legalCmd === 'banned' ? 'gebannt' : 'nicht legal'}
           </p>

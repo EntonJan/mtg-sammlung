@@ -79,5 +79,21 @@ export const wishAlarm = (w, cards) => {
 export const isNativeApp = () => !!window.Capacitor?.isNativePlatform?.()
 
 // Link zur Cardmarket-Seite der Karte (genaues Produkt, sonst Suche nach dem Namen)
+// Cardmarket-Angebote genau dieses Printings: Verkäufer aus Deutschland (sellerCountry=7),
+// Zustand Near Mint oder besser (minCondition=2); die Produktseite listet Angebote nach Preis aufsteigend.
+// Nur möglich, wenn Scryfall die genaue Produktseite kennt – sonst null.
+export const cardmarketBestUrl = (card, foil = false) => {
+  if (!card?.cm || !/\/Products\/Singles\//.test(card.cm)) return null
+  try {
+    const u = new URL(card.cm)
+    u.pathname = u.pathname.replace(/^\/(en|fr|es|it)\//, '/de/')
+    u.searchParams.set('sellerCountry', '7')
+    u.searchParams.set('minCondition', '2')
+    if (foil) u.searchParams.set('isFoil', 'Y')
+    else u.searchParams.delete('isFoil')
+    return u.toString()
+  } catch { return null }
+}
+
 export const cardmarketUrl = (card) =>
   card.cm || `https://www.cardmarket.com/de/Magic/Products/Search?searchString=${encodeURIComponent(card.name.split(' // ')[0])}`
