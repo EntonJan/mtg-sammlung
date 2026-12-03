@@ -34,15 +34,29 @@ const strip = (v) => {
   for (const [k, x] of Object.entries(v)) if (x !== undefined) o[k] = strip(x)
   return o
 }
-const setDoc = (ref, data, opt) => fsSetDoc(ref, strip(data), opt)
-const updateDoc = (ref, data) => fsUpdateDoc(ref, strip(data))
+// Rückgängig: jeder Schreibvorgang meldet sein Ziel-Dokument (der Spieltisch leert damit den Rückgängig-Stapel,
+// sobald der Raum oder der Spielstand eines Mitspielers berührt wird).
+let arenaWriteHook = null
+const noteWrite = (ref) => { try { return arenaWriteHook ? !!arenaWriteHook(ref) : false } catch (e) { return false } }
+// Transaktionen, die Raum/Mitspieler UND oft meinen Stand ändern (Wirken, Anfragen …), sind lokal erst nach dem Commit
+// sichtbar. Solange eine läuft (und kurz danach), wäre ein Schnappschuss veraltet (z. B. Karte noch auf der Hand,
+// obwohl schon auf dem Stack) – dann wird kein Schnappschuss genommen und nichts rückgängig gemacht.
+const undoHold = { tx: 0, until: 0 }
+const undoHeld = () => undoHold.tx > 0 || Date.now() < undoHold.until
+const setDoc = (ref, data, opt) => { noteWrite(ref); return fsSetDoc(ref, strip(data), opt) }
+const updateDoc = (ref, data) => { noteWrite(ref); return fsUpdateDoc(ref, strip(data)) }
 const addDoc = (col, data) => fsAddDoc(col, strip(data))
-const runTx = (fn) => runTransaction(db, (tx) => fn({
-  get: (r) => tx.get(r),
-  update: (r, d) => tx.update(r, strip(d)),
-  set: (r, d, o) => tx.set(r, strip(d), o),
-  delete: (r) => tx.delete(r),
-}))
+const runTx = (fn) => {
+  let held = false
+  const note = (r) => { if (noteWrite(r) && !held) { held = true; undoHold.tx++ } }
+  const release = () => { if (held) { held = false; undoHold.tx--; undoHold.until = Date.now() + 800 } }
+  return runTransaction(db, (tx) => fn({
+    get: (r) => tx.get(r),
+    update: (r, d) => { note(r); return tx.update(r, strip(d)) },
+    set: (r, d, o) => { note(r); return tx.set(r, strip(d), o) },
+    delete: (r) => tx.delete(r),
+  })).then((v) => { release(); return v }, (e) => { release(); throw e })
+}
         
         const generateId = () => Math.random().toString(36).substring(2, 9);
         const ROOM_TIMEOUT_MS = 180000; // 180 seconds = 3 minutes
@@ -1045,7 +1059,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
         const COUNTER_DE = { luck: 'Glück', charge: 'Ladung', oil: 'Öl', shield: 'Schild', stun: 'Betäubung' };
 
         // Commander-Regel 903.9: Commander liegt bereits in der Zielzone – zurück in die Commander-Zone (Standard) oder dort lassen?
-        const CMD_ZONE_TO = { graveyard: 'in den Friedhof', exile: 'ins Exil', hand: 'auf die Hand', library: 'in die Bibliothek' };
+        const CMD_ZONE_TO = { graveyard: 'in den Friedhof', exile: 'ins Exil', hand: 'auf die Hand', library: 'in die Bibliothek', under: 'verdeckt ins Exil (unter einer Karte)' };
         const CommanderChoiceModal = ({ entry, card, onChoose }) => {
             // Mehrere Commander nacheinander (Partner): der Klick/das Enter, das die vorige Frage beantwortet hat, darf
             // nicht gleich die nächste beantworten – kurz nach dem Erscheinen werden Eingaben ignoriert.
@@ -1513,6 +1527,83 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             );
         };
 
+        // Hideaway: oberste N Karten ansehen, eine verdeckt unter den Träger, der Rest unter die Bibliothek
+        const HideawayModal = ({ entry, cards, onConfirm, onSkip, onHover }) => {
+            const [chosen, setChosen] = useState(null);
+            const [random, setRandom] = useState(false);
+            const rest = cards.filter(c => c.instanceId !== chosen);
+            return (
+                <Modal isOpen={true} onClose={onSkip} title={`Hideaway: Sieh dir die obersten ${entry.n} Karten an`}>
+                    <div data-testid="hideaway-modal" className="flex flex-col gap-3">
+                        <p className="text-gray-300 text-sm m-0"><b className="text-yellow-300">{entry.hostName}</b>: Wähle eine Karte – sie kommt <b>verdeckt</b> unter {entry.hostName}. Die übrigen kommen unter die Bibliothek.</p>
+                        <div className="flex flex-wrap gap-3 justify-center">
+                            {cards.map((c, i) => {
+                                const sel = chosen === c.instanceId;
+                                const pos = sel ? null : rest.findIndex(x => x.instanceId === c.instanceId) + 1;
+                                return (
+                                    <button key={c.instanceId} type="button" data-testid="hideaway-card" data-card-name={cardName(c)} onClick={() => setChosen(c.instanceId)}
+                                        onMouseEnter={() => onHover(previewOf(c))} onMouseLeave={() => onHover(null)}
+                                        className="flex flex-col items-center gap-1 bg-gray-900 rounded-lg p-2 cursor-pointer border-solid"
+                                        style={{ width: 132, borderWidth: 2, borderColor: sel ? '#facc15' : 'rgba(138,115,64,0.6)', boxShadow: sel ? '0 0 14px 3px rgba(250,204,21,0.55)' : 'none' }}>
+                                        <img src={c.image_url} alt={cardName(c)} className="w-28 rounded" style={{ minHeight: 60, background: '#1f2937' }} />
+                                        <span className="text-[11px] text-yellow-100 font-bold leading-tight text-center">{cardName(c)}</span>
+                                        <span className="text-[10px]" style={{ color: sel ? '#facc15' : '#a0967f' }}>{sel ? '🂠 wird versteckt' : random ? 'unter die Bibliothek' : `unten, Position ${pos}`}</span>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                            <label className="flex items-center gap-1.5 text-sm text-gray-300 cursor-pointer select-none">
+                                <input data-testid="hideaway-random" type="checkbox" checked={random} onChange={e => setRandom(e.target.checked)} /> Zufällige Reihenfolge
+                            </label>
+                            <span className="text-[11px] text-gray-500">{random ? 'Der Rest kommt in zufälliger Reihenfolge unter die Bibliothek.' : 'Der Rest kommt in der gezeigten Reihenfolge unter die Bibliothek (die letzte ganz unten).'}</span>
+                        </div>
+                        <div className="flex gap-2 justify-end">
+                            <button type="button" onClick={onSkip} className="bg-gray-700 hover:bg-gray-600 text-white text-sm font-bold px-4 py-2 rounded border-0 cursor-pointer" title="Ohne Verstecken schließen (Karten bleiben oben)">Überspringen</button>
+                            <button type="button" data-testid="hideaway-confirm" disabled={!chosen} onClick={() => chosen && onConfirm(chosen, random)}
+                                className={`text-sm font-bold px-4 py-2 rounded border-0 ${chosen ? 'bg-yellow-600 hover:bg-yellow-500 text-gray-950 cursor-pointer' : 'bg-gray-700 text-gray-500 cursor-not-allowed'}`}>🂠 Verstecken</button>
+                        </div>
+                    </div>
+                </Modal>
+            );
+        };
+        // Darunterliegende Karten ansehen (nur der Beherrscher): Spielen (wahlweise ohne Manakosten), Hand, Exil, Friedhof, Bibliothek
+        const UnderViewModal = ({ host, free, onFree, onPlay, onMove, onClose, onHover }) => {
+            const list = host.under || [];
+            const btn = 'w-[92%] px-1 py-0.5 rounded text-[10px] font-bold text-white border-0 cursor-pointer leading-tight';
+            return (
+                <Modal isOpen={true} onClose={onClose} title={`Unter ${cardName(host)} (${list.length} verdeckt)`}>
+                    <div data-testid="under-viewer" className="flex flex-col gap-3">
+                        <label className="flex items-center gap-1.5 text-sm text-gray-300 cursor-pointer select-none">
+                            <input data-testid="under-free" type="checkbox" checked={!!free} onChange={e => onFree(e.target.checked)} /> „Spielen“ ohne Manakosten
+                            {underPlaySentence(host) && <span className="text-[11px] text-gray-500 ml-2" title={underPlaySentence(host)}>– Bedingung bitte selbst prüfen</span>}
+                        </label>
+                        <div className="grid grid-cols-4 gap-3">
+                            {list.map(u => {
+                                const c = u.card || {};
+                                return (
+                                    <div key={u.instanceId} className="relative group" data-testid="under-card" data-card-name={cardName(c)}
+                                        onMouseEnter={() => onHover(previewOf(c))} onMouseLeave={() => onHover(null)}>
+                                        <img src={c.image_url} alt={cardName(c)} className="w-full rounded-lg shadow-lg" style={{ minHeight: 60, background: '#1f2937' }} />
+                                        <span className="absolute left-1 top-1 rounded pointer-events-none" style={{ fontSize: 10, fontWeight: 'bold', padding: '1px 5px', color: '#f1e6c8', background: 'rgba(13,12,10,0.9)', border: '1px solid #d4b46a' }}>🂠 verdeckt</span>
+                                        <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 touch-show flex flex-col items-center justify-center gap-0.5 transition-opacity rounded-lg">
+                                            <button onClick={() => onPlay(u)} className={`${btn} bg-green-600 hover:bg-green-500`} title={isLand(frontFace(c)) ? 'Als Land spielen' : `Wirken – auf den Stack${free ? ' (ohne Manakosten)' : ''}`}>Spielen</button>
+                                            <button onClick={() => onMove(u, 'hand')} className={`${btn} bg-blue-600 hover:bg-blue-500`}>Auf die Hand</button>
+                                            <button onClick={() => onMove(u, 'exile')} className={`${btn} bg-gray-700 hover:bg-gray-600`}>Ins Exil (offen)</button>
+                                            <button onClick={() => onMove(u, 'graveyard')} className={`${btn} bg-gray-600 hover:bg-gray-500`}>In den Friedhof</button>
+                                            <button onClick={() => onMove(u, 'library_top')} className={`${btn} bg-yellow-700 hover:bg-yellow-600`}>Oben auf die Bibliothek</button>
+                                            <button onClick={() => onMove(u, 'library_bottom')} className={`${btn} bg-yellow-800 hover:bg-yellow-700`}>Unter die Bibliothek</button>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                            {list.length === 0 && <p className="col-span-4 text-gray-400 text-center py-6 m-0">Keine Karten darunter</p>}
+                        </div>
+                    </div>
+                </Modal>
+            );
+        };
+
         const StartGameModal = ({ pregameAnswers, getPlayerName, onDismiss }) => (
             <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/85 backdrop-blur-sm p-4">
                 <div className="bg-gray-800 border-2 border-green-500/60 rounded-xl shadow-2xl w-full max-w-md p-6 flex flex-col items-center gap-4">
@@ -1823,6 +1914,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         </div>
                     )}
                     {auraValid && <div className="absolute inset-0 rounded-lg pointer-events-none" style={{ border: '2px solid #facc15', boxShadow: '0 0 10px 3px rgba(250,204,21,0.75)' }} />}
+                    {(card.under || []).length > 0 && (
+                        <span data-testid="tile-under" title={`${card.under.length} verdeckte Karte${card.under.length > 1 ? 'n' : ''}`}
+                            style={{ position: 'absolute', right: 1, top: 1, background: 'rgba(13,12,10,0.92)', border: '1px solid #d4b46a', color: '#f1e6c8', fontSize: 8, fontWeight: 'bold', lineHeight: 1.2, padding: '0 3px', borderRadius: 3, cursor: 'help' }}>🂠 {card.under.length}</span>
+                    )}
                 </div>
             );
         };
@@ -1991,7 +2086,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                         <p className="text-gray-500 text-center py-8">Leer</p>
                                     ) : (
                                         <div className="flex flex-wrap gap-2 justify-center">
-                                            {((viewingZoneLocal === 'graveyard' ? state.graveyard : state.exile) || []).map(card => (
+                                            {((viewingZoneLocal === 'graveyard' ? state.graveyard : state.exile) || []).map(card => card.faceDown ? (
+                                                <div key={card.instanceId} data-testid="facedown-card" className="flex flex-col items-center gap-1 w-24" title="Verdeckte Karte">
+                                                    <CardImage isBack className="w-24 h-[134px]" />
+                                                    <span className="text-[10px] text-gray-400">verdeckt</span>
+                                                </div>
+                                            ) : (
                                                 <div key={card.instanceId} className="flex flex-col items-center gap-1 w-24">
                                                     <img
                                                         src={card.image_url}
@@ -2275,7 +2375,24 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             }
 
             if (mode === 'resolving') {
-                const [damageAssign, setDamageAssign] = React.useState({});
+                const [damageAssign0, setDamageAssign] = React.useState({});
+                const [damageStep, setDamageStep] = React.useState(0);
+                // „Alle automatisch“ gilt für den ganzen Kampf: im normalen Schritt nach dem Erstschlag gleich wieder automatisch
+                const [autoAll, setAutoAll] = React.useState(false);
+                const autoAssignFor = (list) => {
+                    const out = {};
+                    list.forEach(atk => {
+                        const blocker = (blockerMap || {})[atk.instanceId];
+                        if (!blocker) return;
+                        const [atkP] = livePT(atk);
+                        const [, blkT] = livePT(blocker);
+                        const tr = kw(atk, 'trample'), dt = kw(atk, 'deathtouch');
+                        out[atk.instanceId] = { [blocker.instanceId]: tr ? Math.min(atkP, dt ? 1 : Math.max(0, blkT)) : atkP };
+                    });
+                    return out;
+                };
+                // Eigene Eingaben gehen vor; im Schritt nach dem Erstschlag füllt „Alle automatisch“ die übrigen auf
+                const damageAssign = autoAll && damageStep === 1 ? { ...autoAssignFor(attackers || []), ...damageAssign0 } : damageAssign0;
 
                 // Build combat pairs — use module-level getPT which handles both p_t and power/toughness fields
                 const pairs = (attackers||[]).map(atk => {
@@ -2289,7 +2406,6 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     return { atk, blocker, atkP, hasTrample, hasDeathtouch, assigned, totalAssigned, remainingDmg };
                 });
 
-                const [damageStep, setDamageStep] = React.useState(0);
                 // Step 0 = First Strike damage (only cards with First/Double Strike deal damage)
                 // Step 1 = Normal damage (cards without First Strike, plus Double Strike again)
                 const hasAnyFirstStrike = (attackers||[]).some(a => hasFirstStrike(a)) ||
@@ -2401,14 +2517,9 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             <div style={{ display:'flex', gap:8, justifyContent:'flex-end', marginTop:16 }}>
                                 <button onClick={onEndCombat} style={{ background:'#374151', color:'#d1d5db', border:'none', borderRadius:6, padding:'8px 16px', cursor:'pointer', fontSize:12 }}>Kampf beenden</button>
                                 <button onClick={() => {
-                                    const autoAssign = {};
-                                    pairs.forEach(({ atk, blocker, atkP, hasTrample, hasDeathtouch }) => {
-                                        if (!blocker) return;
-                                        const [, blkT] = livePT(blocker);
-                                        autoAssign[atk.instanceId] = { [blocker.instanceId]: hasTrample ? Math.min(atkP, hasDeathtouch ? 1 : Math.max(0, blkT)) : atkP };
-                                    });
-                                    setDamageAssign(autoAssign);
-                                }} style={{ background:'#374151', color:'#9ca3af', border:'1px solid #4b5563', borderRadius:6, padding:'8px 16px', cursor:'pointer', fontSize:12 }}>
+                                    setDamageAssign(autoAssignFor(pairs.map(p => p.atk)));
+                                    setAutoAll(true);
+                                }} data-testid="dmg-auto-all" title={hasAnyFirstStrike && damageStep === 0 ? 'Gilt auch für den normalen Schadensschritt' : undefined} style={{ background:'#374151', color:'#9ca3af', border:'1px solid #4b5563', borderRadius:6, padding:'8px 16px', cursor:'pointer', fontSize:12 }}>
                                     Alle automatisch
                                 </button>
                                 <button onClick={() => {
@@ -2641,8 +2752,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
         // gilt „Hauptphase 1“ – so laufen alte Spiele weiter.
         // Commander-Wahl: Zielzone (moveCardToZone) → Zone im Spielstand, Beschriftungen
         const CMD_ASK_ZONES = { graveyard: 'graveyard', exile: 'exile', hand: 'hand', library_top: 'library', library_bottom: 'library' };
-        const CMD_ZONE_LABEL = { graveyard: 'Friedhof', exile: 'Exil', hand: 'Hand', library: 'Bibliothek' };
-        const CMD_ZONE_IN = { graveyard: 'im Friedhof', exile: 'im Exil', hand: 'auf der Hand', library: 'in der Bibliothek' };
+        const CMD_ZONE_LABEL = { graveyard: 'Friedhof', exile: 'Exil', hand: 'Hand', library: 'Bibliothek', under: 'Verdeckt lassen' };
+        const CMD_ZONE_IN = { graveyard: 'im Friedhof', exile: 'im Exil', hand: 'auf der Hand', library: 'in der Bibliothek', under: 'verdeckt im Exil' };
         const PHASE_STEPS = ['untap', 'upkeep', 'draw', 'main1', 'combat_begin', 'combat_attack', 'combat_block', 'combat_damage', 'combat_end', 'main2', 'end', 'cleanup'];
         const PHASE_LABEL = { untap: 'Enttappen', upkeep: 'Versorgung', draw: 'Ziehen', main1: 'Hauptphase 1', combat_begin: 'Beginn des Kampfes', combat_attack: 'Angreifer erklären', combat_block: 'Blocker erklären', combat_damage: 'Kampfschaden', combat_end: 'Kampfende', main2: 'Hauptphase 2', end: 'Endschritt', cleanup: 'Aufräumen' };
         const PHASE_SHORT = { untap: 'Enttap.', upkeep: 'Versorg.', draw: 'Ziehen', main1: 'Haupt 1', combat_begin: 'Beginn', combat_attack: 'Angriff', combat_block: 'Blocker', combat_damage: 'Schaden', combat_end: 'Kampfende', main2: 'Haupt 2', end: 'Endschr.', cleanup: 'Aufr.' };
@@ -2725,6 +2836,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             return String(t).replace(/\([^)]*\)/g, '');
         };
         const hintSentences = (card) => hintText(card).split(/\n+|(?<=[.!])\s+(?=[A-Z•])/).map(s => s.trim()).filter(Boolean);
+        // Hideaway N (Schlüsselwortzeile; ältere Karten ohne Zahl = 4) → N, sonst 0
+        const hideawayN = (card) => {
+            if (!card) return 0;
+            const raw = String(card.oracle_text || getOracleTextForParsing(card) || '');
+            const m = raw.match(/^\s*hideaway(?:\s+(\d+))?\b/im);
+            if (m) return Number(m[1]) || 4;
+            return (card.keywords || []).some(k => /^hideaway$/i.test(String(k))) ? 4 : 0;
+        };
+        // „You may play/cast the exiled card …“ – Fähigkeit des Trägers, die versteckte Karte zu spielen
+        const UNDER_PLAY_RE = /\b(?:play|cast) the exiled card\b/i;
+        const underPlaySentence = (card) => hintSentences(card).find(s => UNDER_PLAY_RE.test(s)) || '';
         const hintCanDraw = (s) => /\bdraws? (?:a card|cards|\w+ cards)\b/i.test(s);
         // „your“ nur im eigenen Zug, „each opponent's“ nur im Zug eines Gegners, „each“/„the next“ immer.
         const whoseOk = (who, isMyTurn) => {
@@ -2880,11 +3002,34 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
         };
 
         // Gestapelte Trigger-Hinweise (nur für den Besitzer der Karte), max. 4 sichtbar.
-        const HintStack = ({ hints, onDraw, onDismiss, onAction }) => {
+        // Liegt etwas auf dem Stack, weichen die Hinweise dem (zentrierten) Stack-Fenster aus: darüber, sonst rechts/links daneben,
+        // notfalls an den oberen Rand – gemessen am echten Fenster, damit nichts verdeckt wird.
+        const HintStack = ({ hints, onDraw, onDismiss, onAction, stackOpen = false }) => {
+            const boxRef = useRef(null);
+            const [place, setPlace] = useState(null);
+            React.useLayoutEffect(() => {
+                let next = null;
+                const sp = stackOpen ? document.querySelector('[data-testid="stack-panel"]') : null;
+                const me = boxRef.current;
+                if (sp && me && hints.length) {
+                    const r = sp.getBoundingClientRect(), h = me.offsetHeight, W = window.innerWidth, H = window.innerHeight;
+                    if (r.top - 16 >= h) next = { mode: 'above', bottom: Math.round(H - r.top + 8) };
+                    else if (W - r.right - 16 >= 280) next = { mode: 'right', left: Math.round(r.right + 8), top: Math.round(Math.max(8, Math.min(r.top, H - h - 8))), width: Math.min(400, Math.round(W - r.right - 16)) };
+                    else if (r.left - 16 >= 280) next = { mode: 'left', right: Math.round(W - r.left + 8), top: Math.round(Math.max(8, Math.min(r.top, H - h - 8))), width: Math.min(400, Math.round(r.left - 16)) };
+                    else next = { mode: 'top', top: 8 };
+                }
+                if (JSON.stringify(next) !== JSON.stringify(place)) setPlace(next);
+            });
             if (!hints.length) return null;
             const shown = hints.slice(-4);
+            const base = { position: 'fixed', zIndex: 600, display: 'flex', flexDirection: 'column', gap: 6 };
+            const style = !place ? { ...base, left: '50%', bottom: 'calc(50% + 6px)', transform: 'translateX(-50%)', width: 400, maxWidth: 'calc(100vw - 500px)' }
+                : place.mode === 'above' ? { ...base, left: '50%', bottom: place.bottom, transform: 'translateX(-50%)', width: 400, maxWidth: 'calc(100vw - 500px)' }
+                : place.mode === 'right' ? { ...base, left: place.left, top: place.top, width: place.width }
+                : place.mode === 'left' ? { ...base, right: place.right, top: place.top, width: place.width }
+                : { ...base, left: '50%', top: place.top, transform: 'translateX(-50%)', width: 400, maxWidth: 'calc(100vw - 500px)' };
             return ReactDOM.createPortal(
-                <div data-testid="hint-stack" style={{ position: 'fixed', left: '50%', bottom: 'calc(50% + 6px)', transform: 'translateX(-50%)', zIndex: 600, display: 'flex', flexDirection: 'column', gap: 6, width: 400, maxWidth: 'calc(100vw - 500px)' }}>
+                <div ref={boxRef} data-testid="hint-stack" data-place={place?.mode || 'center'} style={style}>
                     {hints.length > shown.length && <div style={{ color: '#a0967f', fontSize: 11, textAlign: 'center' }}>+{hints.length - shown.length} weitere</div>}
                     {shown.map(h => (
                         <div key={h.id} className="hint-card" style={{ background: 'rgba(21,20,17,0.96)', border: '1px solid #d4b46a', borderRadius: 8, padding: '6px 8px', boxShadow: '0 8px 24px rgba(0,0,0,0.6)', color: '#ece4cf', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -2962,6 +3107,13 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const [ptEdit, setPtEdit] = useState(null);
             // Vorlage für das Token-Fenster (aus dem Regeltext einer Karte) oder null
             const [tokenPreset, setTokenPreset] = useState(null);
+            // Hideaway: Warteschlange [{ hostId, hostName, n, ids }] – das Fenster zeigt den ersten Eintrag
+            const [hideawayQueue, setHideawayQueue] = useState([]);
+            // „Karte aus der Hand verdeckt darunterlegen…“: { hostId } · „Darunterliegende Karten ansehen“: { hostId, free }
+            const [underPick, setUnderPick] = useState(null);
+            const [underView, setUnderView] = useState(null);
+            const hideSeenRef = useRef(null);
+            const hideSkipUntilRef = useRef(0);
             // { card, fromZone, type: 'shock'|'check'|'bounce'|'pain'|'reveal'|'scry'|'surveil'|'slow'|'fast' } // triggers waiting to be ordered onto stack
             const isResolvingCombatRef = React.useRef(false);
             const [cmdDmgOpen, setCmdDmgOpen] = useState(false);
@@ -2971,6 +3123,16 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const [myMenuPos, setMyMenuPos] = useState(null);
             const myMenuBtnRef = useRef(null);
             const myMenuRef = useRef(null);
+
+            // ── RÜCKGÄNGIG (nur eigene, lokale Aktionen) ──────────────────────────
+            // Stapel (max. 10) von Schnappschüssen MEINES Spielstands vor jeder rückgängig machbaren Aktion.
+            // Eintrag: { label, kind, at, state (Dokument ohne Buchhaltungsfelder), mana, extRev, drawKey, untapKey, lifeDelta? }
+            // Jede Aktion, die den Raum oder Mitspieler berührt (Stack, Kampf, Phasen, Anfragen …), und jede eingehende
+            // Anfrage leert den Stapel (siehe arenaWriteHook / processRequests); ebenso jeder Schritt- und Zugwechsel.
+            const undoRef = useRef([]);
+            const [undoTick, setUndoTick] = useState(0);
+            const undoBusyRef = useRef(false);
+            const clearUndo = () => { if (undoRef.current.length) { undoRef.current = []; setUndoTick(t => t + 1); } };
 
             // ── MANA POOL ─────────────────────────────────────────────────────────
             const [manaPool, setManaPool] = useState({ W:0, U:0, B:0, R:0, G:0, C:0 });
@@ -3309,12 +3471,13 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     const res = handler(mine, ss.data(), room) || {};
                     // Handler wartet auf eine andere Warteschlange (z. B. returnRequests auf reanimateRequests): nichts anwenden
                     if (res.defer) return 'defer';
-                    if (res.state && Object.keys(res.state).length) tx.update(myStateRef, res.state);
+                    // extRev zählt Änderungen durch Mitspieler – „Rückgängig“ verweigert, wenn sie sich seit dem Schnappschuss geändert hat
+                    if (res.state && Object.keys(res.state).length) tx.update(myStateRef, { ...res.state, extRev: (ss.data().extRev || 0) + 1 });
                     const roomPatch = { [field]: all.filter(r => r?.targetPlayerId !== user.uid) };
                     Object.entries(res.push || {}).forEach(([f, items]) => { if (items?.length) roomPatch[f] = [...(roomPatch[f] || room[f] || []), ...items]; });
                     tx.update(roomRef, roomPatch);
                     return res.after || null;
-                })).then(after => { if (after === 'defer') return 'defer'; if (typeof after === 'function') after(); return false; })
+                })).then(after => { if (after === 'defer') return 'defer'; if (after !== null) clearUndo(); if (typeof after === 'function') after(); return false; })
                     // fehlgeschlagen (offline, Konflikt): nichts wurde angewendet – später erneut versuchen
                     .catch(err => { console.warn('Anfrage', field, err); return attempt < 3; })
                     .then(retry => {
@@ -3355,9 +3518,18 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // Auren gehen in den Friedhof IHRES Besitzers, Ausrüstung bleibt lose auf meinem Feld liegen.
             const cleanLeaving = (card) => {
                 const c = { ...resetFace(card), isTapped: false, counters: (card.counters || []).filter(x => x.type === 'Loyalität') };
-                delete c.attachments; delete c.isCrewed;
+                delete c.attachments; delete c.isCrewed; delete c.under; delete c.faceDown;
                 return c;
             };
+            // ── VERDECKTE KARTEN UNTER EINER KARTE (Hideaway u. ä.) ─────────────
+            // host.under = [{ instanceId, card, faceDown: true, ownerId }] im Spielstand des Beherrschers. Verlässt der Träger
+            // das Spielfeld, kommen sie verdeckt in MEIN Exil (faceDown: true; „Aufdecken“ im Exil).
+            const underToExile = (host) => (host?.under || []).map(u => {
+                const c = { ...resetFace(u.card || {}), instanceId: u.instanceId || u.card?.instanceId, isTapped: false, faceDown: true, counters: [] };
+                delete c.x; delete c.y; delete c.attachments; delete c.under;
+                return c;
+            });
+            const logUnderExiled = (host, n) => logEvent(`${n} verdeckte Karte${n > 1 ? 'n' : ''} unter ${cardName(host)} → Exil (verdeckt)`);
             const shedAttachments = (card, sendRequests = true) => {
                 const ownGy = [], looseEquip = [], falls = [];
                 (card.attachments || []).forEach(a => {
@@ -3604,10 +3776,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     const shedGy = [], shedEquip = [], falls = [];
                     deadCards.forEach(c => { const r = shedAttachments(c, false); shedGy.push(...r.ownGy); shedEquip.push(...r.looseEquip); falls.push(...r.falls); });
                     const returns = foreignDead.map(c => returnRequestFor(c, 'graveyard'));
+                    const underGone = deadCards.map(c => [c, underToExile(c)]).filter(([, u]) => u.length);
                     return {
                         state: {
-                            battlefieldLower: [...bfLower.filter(c => !deadIds.has(c.instanceId)), ...returned, ...shedEquip],
+                            battlefieldLower: [...bfLower.filter(c => !deadIds.has(c.instanceId)), ...returned.map(c => { const n = { ...c }; delete n.under; return n; }), ...shedEquip],
                             battlefieldUpper: bfUpper.filter(c => !deadIds.has(c.instanceId)),
+                            ...(underGone.length ? { exile: [...underGone.flatMap(([, u]) => u), ...(d.exile || [])] } : {}),
                             // Commander erst in den Friedhof – der Besitzer (ich) entscheidet gleich im Fenster (Regel 903.9a)
                             graveyard: [...normalDead.map(cleanLeaving), ...cmdDead.map(cleanLeaving), ...shedGy, ...(d.graveyard || [])],
                             ...(cmdDead.length ? { cmdPending: [...(d.cmdPending || []), ...cmdDead.map(c => ({ instanceId: c.instanceId, name: cardName(c), zone: 'graveyard' }))] } : {})
@@ -3615,6 +3789,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         push: { auraFallRequests: falls, returnRequests: returns },
                         after: () => {
                             foreignDead.forEach(c => addToast(`↩ ${cardName(c)} geht an ${getPlayerName(c.ownerId)} zurück`, 'blue'));
+                            underGone.forEach(([c, u]) => logUnderExiled(c, u.length));
                             if (cmdDead.length) logEvent(`${cmdDead.map(cardName).join(', ')} stirbt (Commander)`, cmdDead);
                             if (normalDead.length) addToast(`💀 ${normalDead.map(c => c.name).join(', ')} → Friedhof`, 'red');
                             if (enduringCards.length) addToast(`♾️ ${enduringCards.map(c => c.name).join(', ')} kehrt als Verzauberung zurück`, 'purple');
@@ -3625,10 +3800,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             }, [lobbyState?.deathRequests, user.uid, !!myState]);
             // Process incoming combat damage requests — attacker can't write our life total directly
             useEffect(() => {
+                // amount > 0: Schaden/Lebensverlust, amount < 0: Lebensgewinn (z. B. Lebensverknüpfung eines Blockers).
+                // reason fehlt = Kampfschaden; sonst Auslöser eines Mitspielers („jeder Gegner verliert X Leben“ …).
                 processRequests('damageRequests', (mine, d) => {
-                    const totalDmg = mine.reduce((s, r) => s + (r.amount || 0), 0);
-                    if (totalDmg <= 0) return {};
-                    return { state: { life: (d.life || 0) - totalDmg }, after: () => addToast(`💔 Du erleidest ${totalDmg} Kampfschaden`, 'red') };
+                    const total = mine.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+                    if (!total && !mine.some(r => r.amount)) return {};
+                    const combat = mine.filter(r => !r.reason).reduce((s, r) => s + (Number(r.amount) || 0), 0);
+                    const other = mine.filter(r => r.reason && r.amount);
+                    return { state: { life: (d.life || 0) - total }, after: () => {
+                        if (combat > 0) addToast(`💔 Du erleidest ${combat} Kampfschaden`, 'red');
+                        other.forEach(r => addToast(r.amount > 0 ? `💔 ${r.src ? `${r.src}: ` : ''}${r.reason} ${r.amount} (${getPlayerName(r.fromPlayerId)})` : `💚 ${r.src ? `${r.src}: ` : ''}${r.reason} +${-r.amount} Leben`, r.amount > 0 ? 'red' : 'green'));
+                    } };
                 });
             }, [lobbyState?.damageRequests, user.uid, !!myState]);
 
@@ -3742,6 +3924,21 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             }, [stepKey]);
             // Lokale Angriffsauswahl gehört zum Zug – beim Zugwechsel verwerfen.
             useEffect(() => { setPendingAttackers([]); setPendingBlocker(null); }, [turnKey]);
+            // Rückgängig: Schritt-/Zugwechsel leert den Stapel (Manapool leert sich, neues Ziehen/Enttappen).
+            useEffect(() => { clearUndo(); }, [stepKey]);
+            // Schreibvorgänge auf den Raum oder fremde Spielstände (Stack, Kampf, Phase, Anfragen, „Moment!“ …) sind nicht
+            // rückgängig zu machen und leeren den Stapel.
+            useEffect(() => {
+                const mine = myStateRef.path;
+                const prefix = `arena_rooms/${roomId}/`;
+                arenaWriteHook = (ref) => {
+                    const p = ref?.path;
+                    if (!p || p === mine) return false;
+                    if (p === roomRef.path || p.startsWith(prefix + 'game_state/')) { clearUndo(); return true; }
+                    return false;
+                };
+                return () => { arenaWriteHook = null; };
+            }, [roomRef, myStateRef, roomId]);
 
             // Trigger-Hinweise (nur Erinnerungen). Gesehene Schritte merken (sessionStorage), damit Neuladen nichts doppelt zeigt.
             const [hints, setHints] = useState([]);
@@ -3955,6 +4152,20 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 })));
                 pushHints(found);
             }, [myBfIds, hasMyState]);
+            // Hideaway: ein Permanent mit „Hideaway N“ betritt mein Spielfeld (egal auf welchem Weg) → Fenster mit den obersten N
+            // Karten. Beim Laden/Neuladen und direkt nach „Rückgängig“ gilt nichts als neu.
+            useEffect(() => {
+                if (!hasMyState) return;
+                const cur = myPermanents();
+                const prev = hideSeenRef.current;
+                hideSeenRef.current = new Set(cur.map(c => c.instanceId));
+                if (!prev || Date.now() < hideSkipUntilRef.current) return;
+                const entered = cur.filter(c => !prev.has(c.instanceId) && hideawayN(c) > 0);
+                if (!entered.length) return;
+                const lib = myState.library || [];
+                if (!lib.length) { addToast('Hideaway: Bibliothek ist leer', 'yellow'); return; }
+                setHideawayQueue(q => [...q, ...entered.filter(h => !q.some(x => x.hostId === h.instanceId)).map(h => ({ hostId: h.instanceId, hostName: cardName(h), n: hideawayN(h) }))]);
+            }, [myBfIds, hasMyState]);
             // Blocker stehen fest (Kampf → „resolving“): „Whenever ~ blocks“ (meine Blocker), „… becomes blocked“ /
             // „… attacks and isn't blocked“ (meine Angreifer)
             const blockSig = combatState && combatState.phase === 'resolving' ? `${turnKey}:${JSON.stringify(Object.entries(combatState.blockerMap || {}).map(([a, b]) => [a, b?.instanceId]).sort())}:${(combatState.attackers || []).map(a => a.instanceId).sort().join(',')}` : '';
@@ -4138,11 +4349,27 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         if (!e.repeat) k.space();
                         return;
                     }
-                    const map = { d: k.draw, e: k.endTurn, h: k.toggleHand, m: k.shuffle, t: k.token, x: k.hold, l: k.toggleLog };
+                    const map = { d: k.draw, e: k.endTurn, h: k.toggleHand, m: k.shuffle, t: k.token, x: k.hold, l: k.toggleLog, u: k.undo };
                     if (map[key]) { e.preventDefault(); map[key](); }
                 };
+                // Strg+Z / Cmd+Z = Rückgängig am Spieltisch. In der Capture-Phase, damit das Rückgängig/Wiederholen der Sammlung
+                // (App, Deck hinter dem Spieltisch) bei offenem Spieltisch nicht mit auslöst; Strg+Y / Strg+Umschalt+Z werden nur geschluckt.
+                // In Eingabefeldern bleibt das normale Rückgängig des Browsers.
+                const onUndoKey = (e) => {
+                    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+                    const key = (e.key || '').toLowerCase();
+                    if (key !== 'z' && key !== 'y') return;
+                    const root = document.querySelector('.arena-root');
+                    if (!root || getComputedStyle(root).display === 'none') return;
+                    const t = e.target;
+                    if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ''))) return;
+                    if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) return;
+                    e.preventDefault(); e.stopPropagation();
+                    if (key === 'z' && !e.shiftKey && !e.repeat && !overlayOpen(root)) kbRef.current?.undo();
+                };
                 window.addEventListener('keydown', onKey);
-                return () => window.removeEventListener('keydown', onKey);
+                window.addEventListener('keydown', onUndoKey, true);
+                return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('keydown', onUndoKey, true); };
             }, []);
 
             if (loading || !myState) {
@@ -4150,8 +4377,73 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             }
 
             // --- REFACTOR: Simplified updateMyState ---
-            const updateMyState = (updates) => {
-                // Simply update our own document. No complex dot notation.
+            // ── RÜCKGÄNGIG: Schnappschuss, Wiederherstellen ───────────────────────
+            // Buchhaltungsfelder werden nie zurückgesetzt (Anfragen-IDs, Zieh-/Enttapp-Schlüssel, Lebensverlust, extRev,
+            // gezeigte Erinnerungen); alles andere (Zonen, Leben, Marker, Anhänge, darunterliegende Karten, Embleme,
+            // Commander-Schaden/-Steuer, cmdPending, Manapool …) gehört zum Schnappschuss.
+            const UNDO_SKIP = ['reqDone', 'lastDrawKey', 'lastUntapKey', 'lifeLost', 'extRev', 'fixRev', 'pregameReveals'];
+            const undoStateOf = (d) => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(d || {}).filter(([k, v]) => !UNDO_SKIP.includes(k) && v !== undefined))));
+            const lifeLabel = (n) => `Leben ${n > 0 ? '+' : n < 0 ? '−' : '±'}${Math.abs(n)}`;
+            // Vor einer eigenen, lokalen Aktion aufrufen. kind 'life'/'mana': schnelle Folgeklicks werden zusammengefasst.
+            const pushUndo = (label, kind = null, lifeDelta = 0) => {
+                if (!label || !myState) return;
+                // Raum-Transaktion unterwegs: lokaler Stand evtl. veraltet → diese Aktion ist nicht rückgängig zu machen
+                if (undoHeld()) { clearUndo(); return; }
+                const st = undoRef.current, top = st[st.length - 1], now = Date.now();
+                if (kind && top && top.kind === kind && now - top.at < 2500 && top.stepKey === stepKey) {
+                    top.at = now;
+                    if (kind === 'life') { top.lifeDelta += lifeDelta; top.label = lifeLabel(top.lifeDelta); }
+                    setUndoTick(t => t + 1);
+                    return;
+                }
+                st.push({ label: kind === 'life' ? lifeLabel(lifeDelta) : label, kind, at: now, lifeDelta, state: undoStateOf(myState), mana: { ...manaPool },
+                    extRev: myState.extRev || 0, fixRev: myState.fixRev || 0, drawKey: myState.lastDrawKey || null, untapKey: myState.lastUntapKey || null, stepKey });
+                if (st.length > 10) st.shift();
+                setUndoTick(t => t + 1);
+            };
+            const undoTop = undoRef.current[undoRef.current.length - 1] || null;
+            const doUndo = () => {
+                const st = undoRef.current;
+                const e = st[st.length - 1];
+                if (!e) { addToast('Nichts rückgängig zu machen', 'yellow'); return; }
+                if (undoBusyRef.current) return;
+                if (undoHeld()) { addToast('Moment – eine Aktion wird noch gespeichert', 'yellow'); return; }
+                if (e.stepKey !== stepKey) { clearUndo(); addToast('Nicht möglich – Schritt oder Zug hat gewechselt', 'yellow'); return; }
+                undoBusyRef.current = true;
+                // wiederhergestellte Permanents gelten nicht als „neu im Spiel“ (kein Hideaway-Fenster)
+                hideSkipUntilRef.current = Date.now() + 2500;
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return 'gone';
+                    const d = snap.data();
+                    // Ein Mitspieler (Anfrage) hat meinen Zustand seit dem Schnappschuss geändert → nicht überschreiben
+                    if ((d.extRev || 0) !== e.extRev) return 'conflict';
+                    // Nie über das automatische Ziehen/Enttappen eines neuen Zugs hinweg
+                    if ((d.lastDrawKey || null) !== e.drawKey || (d.lastUntapKey || null) !== e.untapKey) return 'turn';
+                    // Seitdem gemischt / Zufall / verdeckt geschaut (fixRev): endgültig – auch bei veraltetem Schnappschuss
+                    if ((d.fixRev || 0) !== (e.fixRev || 0)) return 'fixed';
+                    const keep = Object.fromEntries(UNDO_SKIP.filter(k => d[k] !== undefined).map(k => [k, d[k]]));
+                    tx.set(myStateRef, { ...e.state, ...keep, manaPool: e.mana });
+                    return 'ok';
+                }).then(r => {
+                    if (r === 'ok') {
+                        if (undoRef.current[undoRef.current.length - 1] === e) undoRef.current.pop();
+                        setUndoTick(t => t + 1);
+                        setManaPool(e.mana);
+                        addToast(`↶ Rückgängig: ${e.label}`, 'blue');
+                        logEvent(`macht rückgängig: ${e.label}`);
+                    } else if (r === 'conflict') { clearUndo(); addToast('Nicht möglich – ein Mitspieler hat deinen Zustand verändert', 'red'); }
+                    else if (r === 'turn') { clearUndo(); addToast('Nicht möglich – ein neuer Zug hat begonnen', 'yellow'); }
+                    else if (r === 'fixed') { clearUndo(); addToast('Nicht möglich – Mischen, Zufall und verdeckt angesehene Karten sind endgültig', 'yellow'); }
+                }).catch(err => addToast(`❌ Rückgängig fehlgeschlagen: ${err.message}`, 'red')).finally(() => { undoBusyRef.current = false; });
+            };
+
+            // Endgültige Aktionen (Mischen, Zufall, verdeckt angesehene Bibliothekskarten): Stapel leeren und fixRev im selben
+            // Schreibvorgang erhöhen – ein danach (noch aus veraltetem Stand) genommener Schnappschuss kann sie so nie zurückdrehen.
+            const finalPatch = (d) => { clearUndo(); return { fixRev: ((d || myState).fixRev || 0) + 1 }; };
+            // Eigenen Spielstand schreiben. opts.undo = Beschriftung → vorher Schnappschuss für „Rückgängig“.
+            const updateMyState = (updates, opts = null) => {
+                if (opts?.undo) pushUndo(opts.undo, opts.kind || null, opts.lifeDelta || 0);
                 updateDoc(myStateRef, updates);
             };
 
@@ -4159,7 +4451,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 if (myState.library.length === 0) return;
                 const newLib = [...myState.library];
                 const card = newLib.shift();
-                updateMyState({ library: newLib, hand: [...myState.hand, card], ...cmdPendPatch([card], 'hand', myState.cmdPending) });
+                updateMyState({ library: newLib, hand: [...myState.hand, card], ...cmdPendPatch([card], 'hand', myState.cmdPending) }, { undo: 'Karte gezogen' });
                 noteDraw(1);
             };
 
@@ -4168,14 +4460,14 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const n = Math.max(0, Math.min(count, myState.library.length));
                 if (!n) { addToast('Bibliothek ist leer', 'yellow'); return; }
                 const milled = myState.library.slice(0, n);
-                updateMyState({ library: myState.library.slice(n), graveyard: [...[...milled].reverse(), ...(myState.graveyard || [])], ...cmdPendPatch(milled, 'graveyard', myState.cmdPending) });
+                updateMyState({ library: myState.library.slice(n), graveyard: [...[...milled].reverse(), ...(myState.graveyard || [])], ...cmdPendPatch(milled, 'graveyard', myState.cmdPending) }, { undo: `${n} Karte${n > 1 ? 'n' : ''} gemillt` });
                 const names = milled.map(cardName).join(', ');
                 addToast(`🪦 Gemillt: ${names}`, 'purple');
                 logEvent(`millt ${n}: ${names}`, milled);
             };
 
             // Mischen als Transaktion auf dem frischen Stand (nach Bibliotheksaktionen kann der lokale Stand noch veraltet sein)
-            const shuffleLibrary = () => runTx(async (tx) => {
+            const shuffleLibrary = () => { clearUndo(); return runTx(async (tx) => {
                 const snap = await tx.get(myStateRef);
                 if (!snap.exists()) return false;
                 const newLib = [...(snap.data().library || [])];
@@ -4183,10 +4475,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     const j = Math.floor(Math.random() * (i + 1));
                     [newLib[i], newLib[j]] = [newLib[j], newLib[i]];
                 }
-                tx.update(myStateRef, { library: newLib });
+                tx.update(myStateRef, { library: newLib, ...finalPatch(snap.data()) });
                 return true;
             }).then(ok => { if (!ok) return; addToast('🔀 Bibliothek gemischt', 'purple'); logEvent('mischt die Bibliothek'); })
-                .catch(err => addToast(`❌ ${err.message}`, 'red'));
+                .catch(err => addToast(`❌ ${err.message}`, 'red')); };
 
             // ── BIBLIOTHEK DURCHSUCHEN ─────────────────────────────────────────
             // Karte aus der Bibliothek in eine Zone (Transaktion). Protokoll: Hand/Bibliothek ohne Namen, öffentliche Zonen mit Namen.
@@ -4198,6 +4490,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     putOntoBattlefield(fresh, 'library');
                     return Promise.resolve(fresh);
                 }
+                pushUndo({ hand: 'Karte aus der Bibliothek auf die Hand', graveyard: 'Bibliothek → Friedhof', exile: 'Bibliothek → Exil', top: 'Karte oben auf die Bibliothek', bottom: 'Karte unter die Bibliothek' }[dest] || 'Bibliothek');
                 return runTx(async (tx) => {
                     const snap = await tx.get(myStateRef);
                     if (!snap.exists()) return null;
@@ -4241,6 +4534,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // ── CYCLING ───────────────────────────────────────────────────────
             // Karte abwerfen; normales Cycling zieht eine Karte, Typecycling/Landcycling öffnet die Suche (danach mischen).
             const cycleCard = (card, cyc) => {
+                pushUndo(`${cardName(card)} gecycelt`);
                 runTx(async (tx) => {
                     const snap = await tx.get(myStateRef);
                     if (!snap.exists()) return null;
@@ -4294,6 +4588,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const { card, eot } = pe;
                 const p = reset ? 0 : (parseInt(pe.p, 10) || 0), t = reset ? 0 : (parseInt(pe.t, 10) || 0);
                 setPtEdit(null);
+                pushUndo(`Stärke/Widerstand ${cardName(card)}`);
                 runTx(async (tx) => {
                     const snap = await tx.get(myStateRef);
                     if (!snap.exists()) return false;
@@ -4365,7 +4660,10 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 });
 
                 const pend = cmdPendPatch(toGY, 'graveyard', cmdPendPatch(toHand, 'hand', myState.cmdPending).cmdPending || myState.cmdPending);
-                updateMyState({ library: newLibrary, hand: newHand, graveyard: newGY, battlefieldLower: newBFLower, ...cmdPendPatch(toHand, 'hand', myState.cmdPending), ...pend });
+                // Zufällige Reihenfolge unter der Bibliothek: endgültig (sonst ließe sie sich neu auswürfeln)
+                const libUpd = { library: newLibrary, hand: newHand, graveyard: newGY, battlefieldLower: newBFLower, ...cmdPendPatch(toHand, 'hand', myState.cmdPending), ...pend };
+                if (bottomRandom.length > 1) { clearUndo(); updateMyState({ ...libUpd, fixRev: increment(1) }); }
+                else updateMyState(libUpd, { undo: mode === 'surveil' ? 'Überwachen' : mode === 'scry' ? 'Hellsicht' : 'Oberste Karten verteilt' });
                 if (toGY.length) logEvent(`${mode === 'surveil' ? 'Überwachen' : mode === 'scry' ? 'Hellsicht' : 'Bibliothek'}: ${toGY.map(cardName).join(', ')} → Friedhof`, toGY);
                 if (toBF.length) logEvent(`${toBF.map(cardName).join(', ')}: Bibliothek → Spielfeld`, toBF);
 
@@ -4392,7 +4690,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     [newLib[i], newLib[j]] = [newLib[j], newLib[i]];
                 }
                 const newHand = newLib.splice(0, 7);
-                updateMyState({ library: newLib, hand: newHand });
+                updateMyState({ library: newLib, hand: newHand, fixRev: increment(1) });
+                clearUndo();
                 updateDoc(roomRef, {
                     [`mulliganStatus.${user.uid}`]: { count: myMulliganCount + 1, completed: false }
                 });
@@ -4530,10 +4829,18 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             };
             const getDefaultSpawnPosition = (card) => slotPercent(card);
 
-            const ZONE_LABEL = { none: 'Zone eines Mitspielers', battlefield: 'Spielfeld', battlefieldLower: 'Spielfeld', battlefieldUpper: 'Spielfeld', graveyard: 'Friedhof', exile: 'Exil', hand: 'Hand', library: 'Bibliothek', library_top: 'Bibliothek (oben)', library_bottom: 'Bibliothek (unten)', command: 'Commander-Zone', stack: 'Stack' };
+            const ZONE_LABEL = { none: 'Zone eines Mitspielers', under: 'Versteck', battlefield: 'Spielfeld', battlefieldLower: 'Spielfeld', battlefieldUpper: 'Spielfeld', graveyard: 'Friedhof', exile: 'Exil', hand: 'Hand', library: 'Bibliothek', library_top: 'Bibliothek (oben)', library_bottom: 'Bibliothek (unten)', command: 'Commander-Zone', stack: 'Stack' };
             const ZONE_KEY = { hand: 'hand', graveyard: 'graveyard', exile: 'exile', library: 'library', library_top: 'library', library_bottom: 'library', command: 'commandZone', battlefieldLower: 'battlefieldLower', battlefieldUpper: 'battlefieldUpper' };
             // Entfernt die Karte aus ihrer Herkunftszone (in `updates`, damit mehrere Änderungen in EIN Schreiben gehen)
             const removeFrom = (updates, fromZone, id) => {
+                // „under:<Träger-ID>“: Karte liegt verdeckt unter einem meiner Permanents
+                if (String(fromZone).startsWith('under:')) {
+                    const hostId = fromZone.slice(6);
+                    ['battlefieldLower', 'battlefieldUpper'].forEach(z => {
+                        updates[z] = (updates[z] || myState[z] || []).map(c => c.instanceId === hostId ? { ...c, under: (c.under || []).filter(u => u.instanceId !== id) } : c);
+                    });
+                    return updates;
+                }
                 const key = ZONE_KEY[fromZone];
                 if (!key) return updates;
                 updates[key] = (updates[key] || myState[key] || []).filter(c => c.instanceId !== id);
@@ -4564,6 +4871,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
 
                 const base = fromBf ? { ...card, isTapped: false } : prepEnter(card);
                 const newCard = { ...base, x, y, counters: card.counters || [] };
+                delete newCard.faceDown;
                 let updates = {};
                 
                 if (fromZone === 'battlefieldUpper') updates.battlefieldUpper = (myState.battlefieldUpper || []).filter(c => c.instanceId !== card.instanceId);
@@ -4578,11 +4886,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 else if (fromZone === 'graveyard') updates.graveyard = myState.graveyard.filter(c => c.instanceId !== card.instanceId);
                 else if (fromZone === 'exile') updates.exile = myState.exile.filter(c => c.instanceId !== card.instanceId);
                 else if (fromZone === 'library_top' || fromZone === 'library') updates.library = myState.library.filter(c => c.instanceId !== card.instanceId);
+                else if (String(fromZone).startsWith('under:')) removeFrom(updates, fromZone, card.instanceId);
 
-                updateMyState(updates);
+                updateMyState(updates, { undo: fromBf ? 'Karte verschoben' : `${cardName(newCard)} ins Spiel gebracht` });
                 if (!fromBf) {
                     const n = cardName(newCard);
-                    logEvent(fromZone === 'hand' ? `bringt ${n} direkt ins Spiel${newCard.isTapped ? ' (getappt)' : ''}` : `${n}: ${ZONE_LABEL[fromZone] || fromZone} → Spielfeld${newCard.isTapped ? ' (getappt)' : ''}`, [newCard]);
+                    logEvent(fromZone === 'hand' ? `bringt ${n} direkt ins Spiel${newCard.isTapped ? ' (getappt)' : ''}` : `${n}: ${ZONE_LABEL[String(fromZone).split(':')[0]] || fromZone} → Spielfeld${newCard.isTapped ? ' (getappt)' : ''}`, [newCard]);
                     if (newCard.isTapped) addToast(`💤 ${n} kommt getappt ins Spiel`, 'blue');
                 }
             };
@@ -4603,13 +4912,16 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // opts: { auraTarget, counterTarget, counterTargetName, free, exileAfter, foreign: { ownerId, zone } }
             // Stack-Eintrag: { instanceId, card, ownerId (= Beherrscher), ownerName, timestamp, castFrom, exileAfter?, free?,
             //                  auraTarget?, counterTarget?, counterTargetName?, isCopy?, copyOf?, isTrigger … }
-            const CAST_FROM_LABEL = { graveyard: 'aus dem Friedhof', exile: 'aus dem Exil', command: 'aus der Commander-Zone', library: 'aus der Bibliothek' };
+            const CAST_FROM_LABEL = { graveyard: 'aus dem Friedhof', exile: 'aus dem Exil', command: 'aus der Commander-Zone', library: 'aus der Bibliothek', under: 'versteckt' };
             const myName = () => user.displayName || getDeckCommanderDisplayName(deck) || 'Spieler';
             const castSpell = (card, fromZone = 'hand', opts = {}) => {
                 if (!card) return;
                 const foreign = opts.foreign || null;
-                const spell = foreign ? { ...card, ownerId: foreign.ownerId } : card;
-                const castFrom = foreign ? foreign.zone : (String(fromZone).startsWith('library') ? 'library' : fromZone);
+                // „under:<Träger-ID>“: verdeckt unter einem meiner Permanents (Hideaway) – wird in derselben Transaktion entnommen
+                const underHost = !foreign && String(fromZone).startsWith('under:') ? fromZone.slice(6) : null;
+                const spell = foreign ? { ...card, ownerId: foreign.ownerId } : { ...card };
+                delete spell.faceDown;
+                const castFrom = foreign ? foreign.zone : underHost ? 'under' : (String(fromZone).startsWith('library') ? 'library' : fromZone);
                 const exileAfter = opts.exileAfter ?? (['graveyard', 'exile'].includes(castFrom) && exilesAfterZoneCast(spell));
                 const entry = {
                     instanceId: spell.instanceId, card: spell, ownerId: user.uid, ownerName: myName(), timestamp: Date.now(), castFrom,
@@ -4618,7 +4930,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     ...(opts.counterTarget ? { counterTarget: opts.counterTarget, counterTargetName: opts.counterTargetName || '' } : {}),
                 };
                 const trig = castTriggerEntries(spell);
-                const key = foreign ? null : ZONE_KEY[fromZone];
+                const key = foreign ? null : underHost ? 'under' : ZONE_KEY[fromZone];
                 const isCmd = fromZone === 'command';
                 const ownerPresent = foreign && (lobbyState?.players || []).includes(foreign.ownerId);
                 runTx(async (tx) => {
@@ -4632,9 +4944,21 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     if (ss) {
                         if (!ss.exists()) return { r: 'gone' };
                         const d = ss.data();
-                        const arr = d[key] || [];
-                        if (!arr.some(c => c.instanceId === spell.instanceId)) return { r: 'missing' };
-                        const upd = { [key]: arr.filter(c => c.instanceId !== spell.instanceId) };
+                        let upd;
+                        if (underHost) {
+                            let hit = false;
+                            const take = (z) => (d[z] || []).map(c => {
+                                if (c.instanceId !== underHost || !(c.under || []).some(u => u.instanceId === spell.instanceId)) return c;
+                                hit = true;
+                                return { ...c, under: c.under.filter(u => u.instanceId !== spell.instanceId) };
+                            });
+                            upd = { battlefieldLower: take('battlefieldLower'), battlefieldUpper: take('battlefieldUpper') };
+                            if (!hit) return { r: 'missing' };
+                        } else {
+                            const arr = d[key] || [];
+                            if (!arr.some(c => c.instanceId === spell.instanceId)) return { r: 'missing' };
+                            upd = { [key]: arr.filter(c => c.instanceId !== spell.instanceId) };
+                        }
                         if (isCmd) { tax = (d.cmdTax || {})[spell.instanceId] || 0; upd.cmdTax = { ...(d.cmdTax || {}), [spell.instanceId]: tax + 2 }; }
                         tx.update(myStateRef, upd);
                     }
@@ -4696,19 +5020,23 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const placeLand = (card, fromZone, tapped, extra = {}, coords = null) => {
                 const spawn = coords && coords.x !== undefined ? coords : getDefaultSpawnPosition(card);
                 const newCard = { ...card, isTapped: !!tapped, x: spawn.x, y: spawn.y, counters: [] };
+                delete newCard.faceDown;
                 const updates = removeFrom({}, fromZone, card.instanceId);
-                let lower = [...(myState.battlefieldLower || []), newCard];
+                let lower = [...(updates.battlefieldLower || myState.battlefieldLower || []), newCard];
                 // Bounce-Land: ein anderes Land zurück auf die Hand
+                let bounceUnder = [];
                 if (extra.bounce) {
                     lower = lower.filter(c => c.instanceId !== extra.bounce.instanceId);
-                    updates.battlefieldUpper = (myState.battlefieldUpper || []).filter(c => c.instanceId !== extra.bounce.instanceId);
+                    updates.battlefieldUpper = (updates.battlefieldUpper || myState.battlefieldUpper || []).filter(c => c.instanceId !== extra.bounce.instanceId);
                     updates.hand = [...(updates.hand || myState.hand), cleanLeaving(extra.bounce)];
+                    bounceUnder = underToExile((myPermanents().find(c => c.instanceId === extra.bounce.instanceId)) || extra.bounce);
+                    if (bounceUnder.length) updates.exile = [...bounceUnder, ...(updates.exile || myState.exile || [])];
                 }
                 updates.battlefieldLower = lower;
                 if (extra.life) updates.life = myState.life + extra.life;
-                updateMyState(updates);
+                updateMyState(updates, fromZone === 'none' ? null : { undo: fromZone === 'hand' ? 'Land gespielt' : `${cardName(newCard)} ins Spiel gebracht` });
                 const n = cardName(newCard);
-                logEvent(fromZone === 'hand' ? `spielt Land ${n}${tapped ? ' (getappt)' : ''}` : `${n}: ${ZONE_LABEL[fromZone] || fromZone} → Spielfeld${tapped ? ' (getappt)' : ''}`, [newCard]);
+                logEvent(fromZone === 'hand' ? `spielt Land ${n}${tapped ? ' (getappt)' : ''}` : `${n}: ${ZONE_LABEL[String(fromZone).split(':')[0]] || fromZone} → Spielfeld${tapped ? ' (getappt)' : ''}`, [newCard]);
                 if (extra.bounce) logEvent(`${cardName(extra.bounce)} → Hand`, [extra.bounce]);
                 setTimeout(() => fireTriggers('landfall', newCard), 100);
                 return newCard;
@@ -4726,7 +5054,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         );
                         const upd = { battlefieldLower: untap(myState.battlefieldLower), battlefieldUpper: untap(myState.battlefieldUpper) };
                         if (extraUpdates.life) upd.life = myState.life + extraUpdates.life;
-                        updateMyState(upd);
+                        updateMyState(upd, { undo: 'Land enttappt' });
                     }
                     setLandETBModal(null);
                     return;
@@ -4850,8 +5178,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const newCard = { ...prepEnter(spec.aura), x, y };
                 const updates = removeFrom({}, spec.fromZone, spec.aura.instanceId);
                 updates.battlefieldLower = [...(updates.battlefieldLower || myState.battlefieldLower || []), newCard];
-                updateMyState(updates);
-                logEvent(`${cardName(newCard)}: ${ZONE_LABEL[spec.fromZone] || spec.fromZone} → Spielfeld`, [newCard]);
+                updateMyState(updates, spec.fromZone === 'none' ? null : { undo: `${cardName(newCard)} ins Spiel gebracht` });
+                logEvent(`${cardName(newCard)}: ${ZONE_LABEL[String(spec.fromZone).split(':')[0]] || spec.fromZone} → Spielfeld`, [newCard]);
             };
             // Aura an `targetCard` anlegen. Eigene Karte: direkt; fremde Karte: Anfrage an deren Besitzer (attachRequests).
             const chooseAuraTarget = (targetCard, targetZone, targetPlayerId, spec = auraTarget) => {
@@ -4873,7 +5201,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 } else {
                     pushRoomRequest('attachRequests', { id: generateId(), targetPlayerId, targetCardInstanceId: targetCard.instanceId, attachment, fromPlayerId: user.uid });
                 }
-                if (Object.keys(updates).length) updateMyState(updates);
+                if (Object.keys(updates).length) updateMyState(updates, spec.source === 'stack' || spec.fromZone === 'none' || targetPlayerId !== user.uid ? null : { undo: `${cardName(aura)} angelegt` });
                 logEvent(`${cardName(aura)} verzaubert ${cardName(targetCard)}${targetPlayerId !== user.uid ? ` (${getPlayerName(targetPlayerId)})` : ''}`, [aura, targetCard]);
                 addToast(`✨ ${cardName(aura)} → ${cardName(targetCard)}`, 'purple');
             };
@@ -4900,8 +5228,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             break;
                         case 'damage_each_opp':
                         case 'opp_lose_life':
-                            // Fremde Spielstände: nur „life“ darf geändert werden (Regeln), increment vermeidet veraltete Werte
-                            opps.forEach(id => updateDoc(doc(db, 'arena_rooms', roomId, 'game_state', id), { life: increment(-n) }).catch(() => {}));
+                            // Fremde Spielstände ändert jeder selbst (Anfrage wie Kampfschaden) – so bleibt „Rückgängig“ beim Gegner sicher
+                            if (n > 0 && opps.length) pushRoomRequest('damageRequests', opps.map(id => ({ id: generateId(), targetPlayerId: id, amount: n, fromPlayerId: user.uid, reason: effect === 'damage_each_opp' ? 'Schaden' : 'Lebensverlust', src: src || '' })));
                             addToast(effect === 'damage_each_opp' ? `⚡ ${n} Schaden an jeden Gegner` : `🩸 Jeder Gegner verliert ${n} Leben`, 'red');
                             parts.push(EFFECT_LABEL[effect](n));
                             break;
@@ -5038,6 +5366,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 if (a.type === 'gyCast') { setViewingZone({ zone: 'graveyard', filter: { maxMv: a.maxMv, types: a.types || [] }, free: !!a.free, label: `${h.cardName}: MW ≤ ${a.maxMv}` }); return; }
                 if (a.type === 'scry' || a.type === 'surveil') openLibraryAction(a.type, a.n || 1);
                 if (a.type === 'toGy') { const c = myPermanents().find(x => x.instanceId === a.id); if (c) moveCardToZone(c, 'graveyard'); return; }
+                if (a.type === 'underPlay') { if (myPermanents().some(x => x.instanceId === a.hostId)) setUnderView({ hostId: a.hostId, free: true }); else addToast('Der Träger ist nicht mehr auf dem Spielfeld', 'yellow'); return; }
                 if (a.type === 'effects') {
                     const parts = applySimpleEffects(a.effects || [], a.clause, a.src || h.cardName);
                     logEvent(`Auslöser ${a.src || h.cardName}: ${parts.length ? parts.join(', ') : 'ausgeführt'}`);
@@ -5081,7 +5410,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 }
                 const { x, y } = getDefaultSpawnPosition(base);
                 const tok = { ...base, instanceId: generateId(), x, y };
-                updateMyState({ battlefieldLower: [...(myState.battlefieldLower || []), tok] });
+                updateMyState({ battlefieldLower: [...(myState.battlefieldLower || []), tok] }, { undo: `Token-Kopie von ${cardName(card)}` });
                 logEvent(`erstellt eine Token-Kopie von ${cardName(card)}`, [tok]);
                 addToast(`📑 Token-Kopie von ${cardName(card)}`, 'purple');
                 setTimeout(() => fireTriggers('etb', tok), 50);
@@ -5126,6 +5455,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const eqId = equipCard.instanceId;
                 if (targetCard.instanceId === eqId) return;
                 const foreign = targetPlayerId !== user.uid;
+                if (!foreign) pushUndo(`${cardName(equipCard)} ausgerüstet`);
                 runTx(async (tx) => {
                     const rs = foreign ? await tx.get(roomRef) : null;
                     const snap = await tx.get(myStateRef);
@@ -5171,6 +5501,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             };
             // „Ablegen“: Ausrüstung vom Träger lösen – sie bleibt lose in der Artefaktreihe liegen
             const unequip = (equipId) => {
+                pushUndo('Ausrüstung abgelegt');
                 runTx(async (tx) => {
                     const snap = await tx.get(myStateRef);
                     if (!snap.exists()) return null;
@@ -5233,7 +5564,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 }
             };
 
-            const createTokens = (spec) => {
+            const createTokens = (spec, opts = null) => {
                 const { name, stats, quantity, colors, ability } = spec;
                 // Build a minimal pseudo-card so getCardZoneType can classify the token the same way it does
                 // real cards: tokens with stats (p_t) read as creatures, named artifact tokens like Treasure
@@ -5266,7 +5597,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 
                 updateMyState({
                     battlefieldLower: [...(myState.battlefieldLower || []), ...newTokens]
-                });
+                }, opts?.undo ? { undo: opts.undo } : null);
                 const kwTxt = (newTokens[0]?.keywords || []).map(k => KW_DE[k] || k).join(', ');
                 logEvent(`erstellt ${quantity > 1 ? quantity + '× ' : ''}${name}${stats ? ' ' + stats : ''}-Token${kwTxt ? ` (${kwTxt})` : ''}`);
 
@@ -5300,7 +5631,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const requestTokenForPlayer = (targetPlayerId, tokenSpec) => {
                 if (targetPlayerId === user.uid) {
                     if (tokenSpec.isAura) { setAuraAttachPrompt(tokenSpec); return; } // I need to pick my own creature to enchant
-                    createTokens(tokenSpec);
+                    createTokens(tokenSpec, { undo: `${tokenSpec.name}-Token erstellt` });
                     return;
                 }
                 const request = { id: generateId(), targetPlayerId, tokenSpec, fromPlayerId: user.uid };
@@ -5317,7 +5648,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const bf = (myState[targetZone] || []).map(c => 
                     c.instanceId === targetCard.instanceId ? { ...c, auras: [...(c.auras || []), auraEntry] } : c
                 );
-                updateMyState({ [targetZone]: bf });
+                updateMyState({ [targetZone]: bf }, { undo: `${tokenSpec.name}-Token angelegt` });
                 setAuraAttachPrompt(null);
                 logEvent(`erstellt ${tokenSpec.name}-Token an ${cardName(targetCard)}`, [targetCard]);
             };
@@ -5335,7 +5666,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const emblem = def
                     ? { instanceId: generateId(), name, stage: 0, maxStage: def.maxStage, stageText: def.stageText, requiresBearer: def.requiresBearer }
                     : { instanceId: generateId(), name, stage: 1, maxStage: 1, stageText: [customText || name], requiresBearer: false };
-                updateMyState({ emblems: [...myEmblems, emblem] });
+                updateMyState({ emblems: [...myEmblems, emblem] }, { undo: `Emblem ${name}` });
             };
 
             // Advances an emblem to its next stage (e.g. "the Ring tempts you" again). No-ops once maxStage
@@ -5344,7 +5675,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const updated = myEmblems.map(e => 
                     e.instanceId === instanceId ? { ...e, stage: Math.min(e.stage + 1, e.maxStage) } : e
                 );
-                updateMyState({ emblems: updated });
+                updateMyState({ emblems: updated }, { undo: 'Emblem weiter' });
             };
 
             // Sets/changes which creature is the Ring-bearer for a given Ring emblem.
@@ -5352,7 +5683,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const updated = myEmblems.map(e => 
                     e.instanceId === emblemInstanceId ? { ...e, ringBearerInstanceId: creatureInstanceId } : e
                 );
-                updateMyState({ emblems: updated });
+                updateMyState({ emblems: updated }, { undo: 'Ringträger' });
             };
 
             // Combined "the Ring tempts you" step: advances the stage AND lets you (re)pick a Ring-bearer in
@@ -5365,7 +5696,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     if (creatureInstanceId) next.ringBearerInstanceId = creatureInstanceId;
                     return next;
                 });
-                updateMyState({ emblems: updated });
+                updateMyState({ emblems: updated }, { undo: 'Der Ring' });
                 setRingAdvancePrompt(null);
             };
 
@@ -5394,7 +5725,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     c.instanceId === card.instanceId ? updatedCard : c
                 );
                 
-                updateMyState({ [zone]: bf });
+                updateMyState({ [zone]: bf }, { undo: `Marker ${counterType} ${amount > 0 ? '+' : '−'}${Math.abs(amount)}` });
             };
 
             // ── FETCH LAND SYSTEM ────────────────────────────────────────────────────
@@ -5483,7 +5814,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     battlefieldLower: crewVehicle(tapCrewers(myState.battlefieldLower || [])),
                     battlefieldUpper: crewVehicle(tapCrewers(myState.battlefieldUpper || [])),
                 };
-                updateMyState(updates);
+                updateMyState(updates, { undo: `${cardName(vehicle)} bemannt` });
                 setCrewModal(null);
                 addToast(`🚗 ${vehicle.name} ist bemannt – bis Zugende eine Artefaktkreatur`, 'blue');
             };
@@ -5548,7 +5879,9 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     [newLibrary[i], newLibrary[j]] = [newLibrary[j], newLibrary[i]];
                 }
 
-                updateMyState({ library: newLibrary, battlefieldLower: newBattlefield, graveyard: newGY, life: newLife });
+                // Suchen + Mischen: endgültig
+                updateMyState({ library: newLibrary, battlefieldLower: newBattlefield, graveyard: newGY, life: newLife, fixRev: increment(1) });
+                clearUndo();
                 setFetchModal(null);
             };
 
@@ -5979,16 +6312,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const dmgReqsToAdd = Object.entries(oppDamage)
                     .filter(([, dmg]) => dmg > 0)
                     .map(([oppId, dmg]) => ({ id: generateId(), targetPlayerId: oppId, amount: dmg }));
-                if (dmgReqsToAdd.length > 0) {
-                    pushRoomRequest('damageRequests', dmgReqsToAdd);
-                }
-                // Lebensverknüpfung von Blockern: deren Beherrscher erhält Leben (bei Mitspielern nur „life“ per increment)
+                // Lebensverknüpfung von Blockern: deren Beherrscher erhält Leben – als Anfrage (negativer Betrag), im selben
+                // Schreibvorgang wie der Kampfschaden; jeder Spieler ändert nur seinen eigenen Spielstand
                 Object.entries(blockerLife).forEach(([uid, n]) => {
                     if (n <= 0) return;
                     if (uid === user.uid) return;
-                    updateDoc(doc(db, 'arena_rooms', roomId, 'game_state', uid), { life: increment(n) }).catch(() => {});
+                    dmgReqsToAdd.push({ id: generateId(), targetPlayerId: uid, amount: -n, fromPlayerId: user.uid, reason: 'Lebensverknüpfung', src: '' });
                     addToast(`💚 ${getPlayerName(uid)}: Lebensverknüpfung +${n} Leben`, 'green');
                 });
+                if (dmgReqsToAdd.length > 0) {
+                    pushRoomRequest('damageRequests', dmgReqsToAdd);
+                }
                 // „Whenever ~ / a creature you control deals combat damage to a player“: Hinweise (mit „Ausführen“ bei einfachen Effekten)
                 if (playerHits.length && combat.attackerId === user.uid) {
                     const mineNow = myPermanents();
@@ -6027,17 +6361,20 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             ...enduringCards.map(c => ({ ...c, isTapped:false, type_line: c.type_line?.replace(/Enchantment Creature/i,'Enchantment').replace(/\bCreature\b/i,'').trim()||'Enchantment', x:50, y:50 })),
                             ...undyingCards.map(c => ({ ...c, isTapped:false, counters:[...(c.counters||[]).filter(x=>x.type!=='+1/+1'), {type:'+1/+1',count:1}], x:50, y:50 })),
                             ...persistCards.map(c => ({ ...c, isTapped:false, counters:[...(c.counters||[]).filter(x=>x.type!=='-1/-1'), {type:'-1/-1',count:1}], x:50, y:50 })),
-                        ];
+                        ].map(c => { const n = { ...c }; delete n.under; return n; });
+                        const underGone = allDead.map(c => [c, underToExile(c)]).filter(([, u]) => u.length);
                         tx.update(myStateRef, {
                             battlefieldLower: [...bfLower.filter(c => !myDeadIds.has(c.instanceId)), ...returned, ...shedEquip],
                             battlefieldUpper: bfUpper.filter(c => !myDeadIds.has(c.instanceId)),
                             graveyard: [...normalDead.map(cleanLeaving), ...cmdDead.map(cleanLeaving), ...shedGy, ...(data.graveyard || [])],
                             ...(cmdDead.length ? { cmdPending: [...(data.cmdPending || []), ...cmdDead.map(c => ({ instanceId: c.instanceId, name: cardName(c), zone: 'graveyard' }))] } : {}),
+                            ...(underGone.length ? { exile: [...underGone.flatMap(([, u]) => u), ...(data.exile || [])] } : {}),
                             // Leben auf dem frischen Stand (Erst- und normaler Kampfschaden kurz nacheinander: kein veralteter Wert)
                             ...('life' in myUpdates ? { life: (typeof data.life === 'number' ? data.life : myState.life) - myDmg + myLifeGained } : {})
                         });
-                        return { normalDead, enduringCards, undyingCards, persistCards, foreignDead, shedFalls, allDead };
+                        return { normalDead, enduringCards, undyingCards, persistCards, foreignDead, shedFalls, allDead, underGone };
                     }).then(result => {
+                        (result?.underGone || []).forEach(([c, u]) => logUnderExiled(c, u.length));
                         (result?.shedFalls || []).forEach(f => pushRoomRequest('auraFallRequests', f));
                         (result?.foreignDead || []).forEach(c => returnToOwner(c, 'graveyard'));
                         if (result?.normalDead?.length) addToast(`💀 ${result.normalDead.map(c => c.name).join(', ')} → Friedhof`, 'red');
@@ -6272,6 +6609,15 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 if (isOnBattlefield && !cardMenu?.isAttachment) {
                     options.push({ label: '💀 In den Friedhof', action: () => moveCardToZone(card, 'graveyard') });
                     options.push({ label: '🚫 Ins Exil', action: () => moveCardToZone(card, 'exile') });
+                    // Verdeckt darunterliegende Karten (Hideaway u. ä.)
+                    const liveHost = myPermanents().find(c => c.instanceId === card.instanceId) || card;
+                    const nUnder = (liveHost.under || []).length;
+                    options.push({ label: '🂠 Oberste Karte verdeckt darunterlegen', action: () => putUnder(liveHost, 'library') });
+                    options.push({ label: '🂠 Karte aus der Hand verdeckt darunterlegen…', action: () => { if (!(myState.hand || []).length) { addToast('Keine Handkarten', 'yellow'); return; } setUnderPick({ hostId: card.instanceId }); }, disabled: !(myState.hand || []).length });
+                    if (nUnder) {
+                        options.push({ label: '👁 Darunterliegende Karten ansehen', action: () => setUnderView({ hostId: card.instanceId, free: /without paying/i.test(underPlaySentence(liveHost)) }) });
+                        if (underPlaySentence(liveHost)) options.push({ label: '▶ Versteckte Karte spielen', action: () => setUnderView({ hostId: card.instanceId, free: true }) });
+                    }
                     options.push(...copyOptions);
                 }
 
@@ -6283,11 +6629,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 if (!hasFaces(card)) return;
                 const idx = card.faceIndex === 1 ? 0 : 1;
                 const flipped = withFace(card, idx);
-                updateMyState({ [zone]: (myState[zone] || []).map(c => c.instanceId === card.instanceId ? { ...flipped, isTapped: c.isTapped, x: c.x, y: c.y, counters: c.counters || [], attachments: c.attachments } : c) });
+                updateMyState({ [zone]: (myState[zone] || []).map(c => c.instanceId === card.instanceId ? { ...flipped, isTapped: c.isTapped, x: c.x, y: c.y, counters: c.counters || [], attachments: c.attachments, under: c.under } : c) }, { undo: `${cardName(card)} umgedreht` });
                 logEvent(`dreht ${cardName(card)} um → ${cardName(flipped)}`, [card, flipped]);
                 setHoveredCard(null);
             };
 
+            const MOVE_LABEL = { hand: 'auf die Hand', graveyard: 'in den Friedhof', exile: 'ins Exil', library_top: 'oben auf die Bibliothek', library_bottom: 'unter die Bibliothek', command: 'in die Commander-Zone' };
             const moveCardToZone = (card, toZone) => {
                 const filter = c => c.instanceId !== card.instanceId;
                 const has = (arr) => (arr || []).some(c => c.instanceId === card.instanceId);
@@ -6311,10 +6658,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 const wasOnBattlefield = fromZone === 'battlefield';
                 const leavingBattlefield = wasOnBattlefield && toZone !== 'battlefieldUpper' && toZone !== 'battlefieldLower';
                 const original = card;
+                pushUndo(MOVE_LABEL[toZone] ? `${fromZone === 'hand' || fromZone === 'library' ? 'Karte' : cardName(card)} ${MOVE_LABEL[toZone]}` : 'Karte bewegt');
+                // verdeckte Karte verlässt das Exil → offen
+                if (card.faceDown && fromZone === 'exile' && toZone !== 'exile') { card = { ...card }; delete card.faceDown; }
+                let underGone = [];
                 if (leavingBattlefield) {
                     const { ownGy, looseEquip } = shedAttachments(card);
                     if (ownGy.length) updates.graveyard = [...ownGy, ...updates.graveyard];
                     if (looseEquip.length) updates.battlefieldLower = [...updates.battlefieldLower, ...looseEquip];
+                    // darunterliegende (verdeckte) Karten → mein Exil, weiter verdeckt
+                    underGone = underToExile(card);
+                    if (underGone.length) updates.exile = [...underGone, ...updates.exile];
                     // Counters are removed when a card leaves the battlefield (rule 704.5), Loyalität bleibt;
                     // doppelseitige Karten zeigen wieder die Vorderseite.
                     card = cleanLeaving(card);
@@ -6337,6 +6691,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 else if (toZone === 'library_bottom') updates.library = [...updates.library, card];
 
                 updateMyState(updates);
+                if (underGone.length) logUnderExiled(original, underGone.length);
 
                 // Protokoll (öffentliche Zonen mit Namen; Hand/Bibliothek ohne Namen)
                 const dest = toZone;
@@ -6367,24 +6722,30 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // ── COMMANDER: Commander-Zone oder Zielzone? (Regel 903.9a/b) ─────────────
             // Jeder Weg (Kampf, Anfragen, Kontextmenü, Ziehen, Stack) legt den Commander zuerst in die Zielzone und
             // vermerkt ihn in myState.cmdPending; das Fenster fragt den Besitzer. Übersteht Neuladen.
-            const cmdPendingShown = (myState.cmdPending || []).filter(p => (myState[p.zone] || []).some(c => c.instanceId === p.instanceId));
+            // Karten der Zone eines Eintrags; zone 'under' = verdeckt unter dem Träger p.hostId (Hideaway: auch das ist Exil, 903.9a)
+            const pendZoneCards = (d, p) => p.zone === 'under'
+                ? [...(d.battlefieldLower || []), ...(d.battlefieldUpper || [])].filter(h => h.instanceId === p.hostId).flatMap(h => (h.under || []).map(u => ({ ...(u.card || {}), instanceId: u.instanceId })))
+                : (d[p.zone] || []);
+            const cmdPendingShown = (myState.cmdPending || []).filter(p => pendZoneCards(myState, p).some(c => c.instanceId === p.instanceId));
             const resolveCmdChoice = (entry, toCommand) => runTx(async (tx) => {
                 const snap = await tx.get(myStateRef);
                 if (!snap.exists()) return null;
                 const d = snap.data();
-                const arr = d[entry.zone] || [];
+                const arr = pendZoneCards(d, entry);
                 const card = arr.find(c => c.instanceId === entry.instanceId);
                 // erledigte und veraltete Einträge (Karte nicht mehr in der Zone) entfernen
-                const upd = { cmdPending: (d.cmdPending || []).filter(p => p.instanceId !== entry.instanceId && (d[p.zone] || []).some(c => c.instanceId === p.instanceId)) };
+                const upd = { cmdPending: (d.cmdPending || []).filter(p => p.instanceId !== entry.instanceId && pendZoneCards(d, p).some(c => c.instanceId === p.instanceId)) };
                 if (toCommand && card) {
-                    upd[entry.zone] = arr.filter(c => c.instanceId !== entry.instanceId);
+                    if (entry.zone === 'under') Object.assign(upd, withHostUnder(d, entry.hostId, (u) => u.filter(x => x.instanceId !== entry.instanceId))?.upd || {});
+                    else upd[entry.zone] = arr.filter(c => c.instanceId !== entry.instanceId);
                     upd.commandZone = [{ ...cleanLeaving(card), counters: [] }, ...(d.commandZone || []).filter(c => c.instanceId !== card.instanceId)];
                 }
                 tx.update(myStateRef, upd);
                 return card ? (toCommand ? 'cmd' : 'stay') : null;
             }).then(r => {
-                if (r === 'cmd') { logEvent(`${entry.name}: ${CMD_ZONE_LABEL[entry.zone]} → Commander-Zone (Commander-Regel)`); addToast(`👑 ${entry.name} → Commander-Zone`, 'blue'); }
-                if (r === 'stay') logEvent(`${entry.name} bleibt ${CMD_ZONE_IN[entry.zone]} (statt Commander-Zone)`);
+                if (r === 'cmd') { logEvent(`${entry.name}: ${entry.zone === 'under' ? 'verdeckt im Exil' : CMD_ZONE_LABEL[entry.zone]} → Commander-Zone (Commander-Regel)`); addToast(`👑 ${entry.name} → Commander-Zone`, 'blue'); }
+                // verdeckt bleibt verdeckt: kein Name im Protokoll
+                if (r === 'stay' && entry.zone !== 'under') logEvent(`${entry.name} bleibt ${CMD_ZONE_IN[entry.zone]} (statt Commander-Zone)`);
             }).catch(err => addToast(`❌ ${err.message}`, 'red'));
 
             // Direkt aufs Spielfeld (ohne Stack) aus Friedhof/Exil/Bibliothek – Reihe nach Kartentyp, Länder mit ETB-Logik,
@@ -6392,6 +6753,136 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             const putOntoBattlefield = (card, fromZone) => playCard(card, fromZone, 'lower');
             // Zauber aus einer Zone wirken (Rückblende, Flucht …): Länder werden gespielt, alles andere auf den Stack
             const playFromZone = (card, fromZone, opts = {}) => { if (isLand(frontFace(card))) enterLand(card, fromZone); else castSpell(card, fromZone, opts); };
+
+            // ── VERSTECK: verdeckt unter einen Permanent legen, ansehen, spielen, Hideaway ─────────
+            const underEntryOf = (c) => {
+                const card = { ...resetFace(c), isTapped: false, counters: [] };
+                ['x', 'y', 'attachments', 'under', 'faceDown', 'isCrewed'].forEach(k => delete card[k]);
+                return { instanceId: c.instanceId, card, faceDown: true, ownerId: user.uid };
+            };
+            // Träger mit neuem under-Array in beiden Reihen ersetzen (für Transaktionen auf dem frischen Stand d)
+            const withHostUnder = (d, hostId, fn) => {
+                let host = null;
+                const map = (z) => (d[z] || []).map(c => { if (c.instanceId !== hostId) return c; host = c; return { ...c, under: fn(c.under || []) }; });
+                const upd = { battlefieldLower: map('battlefieldLower'), battlefieldUpper: map('battlefieldUpper') };
+                return host ? { upd, host } : null;
+            };
+            // Commander verdeckt unter einen Träger (= Exil): Commander-Regel 903.9a fragen
+            const underCmdPend = (c, hostId, base) => {
+                const p = cmdPendPatch([c], 'under', base);
+                return p.cmdPending ? { cmdPending: p.cmdPending.map(x => x.instanceId === c.instanceId ? { ...x, hostId } : x) } : {};
+            };
+            // Oberste Karte der Bibliothek bzw. eine Handkarte verdeckt unter `host` legen
+            const putUnder = (host, from, handCard = null) => {
+                pushUndo(from === 'hand' ? 'Handkarte verdeckt darunter gelegt' : 'Oberste Karte verdeckt darunter gelegt');
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return null;
+                    const d = snap.data();
+                    let c = null;
+                    const extra = {};
+                    if (from === 'hand') {
+                        c = (d.hand || []).find(x => x.instanceId === handCard?.instanceId);
+                        if (!c) return 'missing';
+                        extra.hand = d.hand.filter(x => x.instanceId !== c.instanceId);
+                    } else {
+                        const lib = d.library || [];
+                        if (!lib.length) return 'empty';
+                        c = lib[0];
+                        extra.library = lib.slice(1);
+                    }
+                    const res = withHostUnder(d, host.instanceId, (u) => [...u, underEntryOf(c)]);
+                    if (!res) return 'nohost';
+                    tx.update(myStateRef, { ...res.upd, ...extra, ...underCmdPend(c, host.instanceId, d.cmdPending) });
+                    return 'ok';
+                }).then(r => {
+                    if (r === 'ok') { logEvent(`legt ${from === 'hand' ? 'eine Handkarte' : 'die oberste Karte der Bibliothek'} verdeckt unter ${cardName(host)}`, [host]); addToast(`🂠 Karte verdeckt unter ${cardName(host)}`, 'purple'); }
+                    else if (r === 'empty') addToast('Bibliothek ist leer', 'yellow');
+                    else if (r === 'missing') addToast('Karte ist nicht mehr auf der Hand', 'yellow');
+                    else if (r === 'nohost') addToast(`${cardName(host)} ist nicht mehr auf dem Spielfeld`, 'yellow');
+                }).catch(err => addToast(`❌ ${err.message}`, 'red'));
+            };
+            // Darunterliegende Karte in eine Zone: Hand/Bibliothek bleibt geheim, Friedhof/Exil offen (mit Namen)
+            const UNDER_DEST = { hand: 'auf die Hand', exile: 'ins Exil (offen)', graveyard: 'in den Friedhof', library_top: 'oben auf die Bibliothek', library_bottom: 'unter die Bibliothek' };
+            const moveUnder = (hostId, underId, dest) => {
+                const hostNow = myPermanents().find(c => c.instanceId === hostId);
+                pushUndo(`Versteckte Karte ${UNDER_DEST[dest]}`);
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return null;
+                    const d = snap.data();
+                    let taken = null;
+                    const res = withHostUnder(d, hostId, (u) => { taken = u.find(x => x.instanceId === underId) || null; return u.filter(x => x.instanceId !== underId); });
+                    if (!res || !taken) return null;
+                    const c = { ...(taken.card || {}), instanceId: underId };
+                    delete c.faceDown;
+                    const upd = { ...res.upd };
+                    if (dest === 'hand') { upd.hand = [...(d.hand || []), c]; Object.assign(upd, cmdPendPatch([c], 'hand', d.cmdPending)); }
+                    else if (dest === 'exile') { upd.exile = [c, ...(d.exile || [])]; Object.assign(upd, cmdPendPatch([c], 'exile', d.cmdPending)); }
+                    else if (dest === 'graveyard') { upd.graveyard = [c, ...(d.graveyard || [])]; Object.assign(upd, cmdPendPatch([c], 'graveyard', d.cmdPending)); }
+                    else if (dest === 'library_top') upd.library = [c, ...(d.library || [])];
+                    else if (dest === 'library_bottom') upd.library = [...(d.library || []), c];
+                    else return null;
+                    tx.update(myStateRef, upd);
+                    return { c, host: res.host };
+                }).then(r => {
+                    if (!r) { addToast('Die Karte liegt nicht mehr darunter', 'yellow'); return; }
+                    const hn = cardName(r.host || hostNow);
+                    if (dest === 'exile' || dest === 'graveyard') logEvent(`${cardName(r.c)}: unter ${hn} → ${dest === 'exile' ? 'Exil (offen)' : 'Friedhof'}`, [r.c]);
+                    else logEvent(`legt eine verdeckte Karte unter ${hn} ${UNDER_DEST[dest]}`);
+                }).catch(err => addToast(`❌ ${err.message}`, 'red'));
+            };
+            // „Spielen“: Länder werden gespielt, alles andere wird (wahlweise ohne Manakosten) gewirkt – Entnahme in derselben Transaktion
+            const playUnder = (hostId, u, free) => {
+                setUnderView(null); setHoveredCard(null);
+                const c = { ...(u.card || {}), instanceId: u.instanceId };
+                delete c.faceDown;
+                if (isLand(frontFace(c))) { enterLand(c, `under:${hostId}`); return; }
+                castSpell(c, `under:${hostId}`, { free: !!free, exileAfter: false });
+            };
+            // Verdeckte Karte im Exil aufdecken
+            const revealExiled = (card) => {
+                updateMyState({ exile: (myState.exile || []).map(c => { if (c.instanceId !== card.instanceId) return c; const n = { ...c }; delete n.faceDown; return n; }) }, { undo: 'Exilkarte aufgedeckt' });
+                logEvent(`deckt ${cardName(card)} im Exil auf`, [card]);
+            };
+            // Erinnerung beim Tappen eines Trägers mit „… play the exiled card …“ – die Bedingung prüft der Spieler selbst
+            const underPlayHint = (card) => {
+                if (!(card?.under || []).length) return;
+                const sent = underPlaySentence(card);
+                if (!sent) return;
+                const cond = (sent.match(/\b(if [^.]*)/i) || [])[1];
+                pushHints([{ key: `hide:${card.instanceId}:${Date.now()}`, cardName: cardName(card), reason: cond ? `Bedingung prüfen: ${cond}` : 'Versteckte Karte', sentence: sent, canDraw: false,
+                    actionLabel: 'Versteckte Karte spielen', action: { type: 'underPlay', hostId: card.instanceId } }]);
+            };
+            // Hideaway bestätigen: gewählte Karte verdeckt unter den Träger, der Rest (gezeigte Reihenfolge oder zufällig) unter die Bibliothek
+            const resolveHideaway = (entry, ids, chosenId, random) => {
+                setHideawayQueue(q => q.filter(x => x !== entry));
+                setHoveredCard(null);
+                // Verdeckt angesehen (und ggf. zufällig sortiert): endgültig, nicht rückgängig zu machen
+                clearUndo();
+                runTx(async (tx) => {
+                    const snap = await tx.get(myStateRef);
+                    if (!snap.exists()) return null;
+                    const d = snap.data();
+                    const lib = d.library || [];
+                    const shown = ids.map(id => lib.find(c => c.instanceId === id)).filter(Boolean);
+                    const chosen = shown.find(c => c.instanceId === chosenId);
+                    if (!chosen) return null;
+                    const rest = shown.filter(c => c !== chosen);
+                    if (random) for (let i = rest.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [rest[i], rest[j]] = [rest[j], rest[i]]; }
+                    const upd = { library: [...lib.filter(c => !ids.includes(c.instanceId)), ...rest] };
+                    const res = withHostUnder(d, entry.hostId, (u) => [...u, underEntryOf(chosen)]);
+                    // Träger schon weg: die Karte wird trotzdem verdeckt ins Exil gelegt
+                    if (res) Object.assign(upd, res.upd, underCmdPend(chosen, entry.hostId, d.cmdPending));
+                    else { upd.exile = [{ ...underEntryOf(chosen).card, faceDown: true }, ...(d.exile || [])]; Object.assign(upd, cmdPendPatch([chosen], 'exile', d.cmdPending)); }
+                    tx.update(myStateRef, { ...upd, ...finalPatch(d) });
+                    return { onHost: !!res, rest: rest.length };
+                }).then(r => {
+                    if (!r) { addToast('Hideaway: Karten liegen nicht mehr oben auf der Bibliothek', 'yellow'); return; }
+                    logEvent(`versteckt eine Karte unter ${entry.hostName}${r.onHost ? '' : ' (verdeckt im Exil)'}${r.rest ? ` und legt ${r.rest} Karte${r.rest > 1 ? 'n' : ''} unter die Bibliothek` : ''}`);
+                    addToast(`🂠 Karte unter ${entry.hostName} versteckt`, 'purple');
+                }).catch(err => addToast(`❌ ${err.message}`, 'red'));
+            };
 
             // Reanimieren aus dem Friedhof/Exil eines Mitspielers: Karte kommt unter MEINE Kontrolle (ownerId = Besitzer),
             // der Besitzer entfernt sie per reanimateRequests aus seiner Zone. Verlässt sie mein Feld, geht sie zurück zu ihm.
@@ -6428,8 +6919,13 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     }
                     return c;
                 });
+                const att = !card ? allBF.flatMap(c => c.attachments || []).find(a => a.instanceId === id) : null;
+                const wasTapped = card ? !!card.isTapped : !!att?.isTapped;
+                pushUndo(`${cardName(card || att?.card || att) || 'Karte'} ${wasTapped ? 'enttappt' : 'getappt'}`);
                 // If tapping (not untapping) a land, add its mana to the pool
                 if (card && !card.isTapped && isLand(card)) tapLandForMana(card, clickEvent);
+                // Versteckte Karte (Hideaway u. ä.): beim Tappen des Trägers an das Spielen erinnern – Bedingung prüft der Spieler
+                if (card && !card.isTapped) underPlayHint(card);
                 if (isUpper) {
                     updateMyState({ battlefieldUpper: toggleInList(myState.battlefieldUpper) });
                 } else {
@@ -6564,7 +7060,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             })();
 
             // ⋯ menu of the left console, anchored to the right of its button and kept inside the viewport.
-            const MY_MENU_H = 122;
+            const MY_MENU_H = 160;
             const toggleMyMenu = () => {
                 if (myMenuPos) { setMyMenuPos(null); return; }
                 const r = myMenuBtnRef.current?.getBoundingClientRect();
@@ -6673,7 +7169,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     } else {
                         updates.battlefieldLower = [...updates.battlefieldLower, movedCard];
                     }
-                    updateMyState(updates);
+                    updateMyState(updates, { undo: `${cardName(draggedCard.card)} verschoben` });
                 } else if (draggedCard.fromZone === 'stack' && isAuraCard(draggedCard.card)) {
                     // Auras always need a creature target - dropping one onto empty battlefield space (missing
                     // the card underneath) does nothing, rather than letting it sit there with no host.
@@ -6688,7 +7184,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     const updates = { [hostZone]: stripped };
                     const targetKey = targetBattlefield === 'upper' ? 'battlefieldUpper' : 'battlefieldLower';
                     updates[targetKey] = [...(updates[targetKey] || myState[targetKey] || []), freedCard];
-                    updateMyState(updates);
+                    updateMyState(updates, { undo: 'Ausrüstung abgelegt' });
                 } else if (draggedCard.fromZone === 'hand' && landBackIdx(draggedCard.card) != null && !isLand(draggedCard.card)) {
                     // Modale Karte mit Land-Rückseite: auf die Länderreihe gezogen → als Land, sonst wie gewohnt
                     const g = measureMyGeom(), z = g.zones.land, py = e.clientY - rect.top, px = e.clientX - rect.left;
@@ -6824,6 +7320,26 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                             setCardMenu({ x: e.clientX, y: e.clientY, card, zone: isMine ? zone : 'opp_bf' });
                         }}
                     >
+                        {/* Verdeckt darunterliegende Karten: Rückseiten lugen oben links hinter dem Träger hervor, mit Anzahl. Für alle
+                            Spieler nur Rückseiten – ansehen kann sie nur der Beherrscher (Klick / Kontextmenü). */}
+                        {(card.under || []).length > 0 && (() => {
+                            const nU = card.under.length;
+                            const tip = `${nU} verdeckte Karte${nU > 1 ? 'n' : ''}${isMine ? ' – Klick: ansehen' : ''}`;
+                            return (
+                                <>
+                                    <div data-testid="under-stack" data-count={nU} title={tip}
+                                        onClick={(e) => { if (auraClick(e)) return; e.stopPropagation(); if (isMine) setUnderView({ hostId: card.instanceId, free: /without paying/i.test(underPlaySentence(card)) }); }}
+                                        style={{ position: 'absolute', left: -9, top: -9, width: 90, height: 120, zIndex: 0 }}>
+                                        {Array.from({ length: Math.min(nU, 3) }).map((_, i) => (
+                                            <div key={i} className="arena-cardback" style={{ position: 'absolute', left: -i * 3, top: -i * 3, width: 90, height: 120, borderRadius: 8, boxShadow: '-2px 3px 8px rgba(0,0,0,0.6)' }} />
+                                        )).reverse()}
+                                    </div>
+                                    <span data-testid="under-count" title={tip}
+                                        onClick={(e) => { e.stopPropagation(); if (isMine) setUnderView({ hostId: card.instanceId, free: /without paying/i.test(underPlaySentence(card)) }); }}
+                                        style={{ position: 'absolute', left: -14, top: -14, zIndex: 7, minWidth: 20, height: 18, padding: '0 4px', borderRadius: 9, background: 'rgba(13,12,10,0.95)', border: '1px solid #d4b46a', color: '#f1e6c8', fontSize: 10, fontWeight: 'bold', lineHeight: '16px', textAlign: 'center', whiteSpace: 'nowrap', boxShadow: '0 2px 6px rgba(0,0,0,0.7)', cursor: isMine ? 'pointer' : 'help' }}>🂠 {nU}</span>
+                                </>
+                            );
+                        })()}
                         {/* Ausrüstung: auf meiner Hälfte unter dem Träger (nach den Auren) – darüber läge sie unter der Phasenleiste und
                             wäre nicht anklickbar; auf der gespiegelten Gegnerhälfte wie bisher darüber (Richtung Länderreihe). */}
                         {equipmentAttachments.map((a, i) => (
@@ -6968,7 +7484,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
             // Aktionen für die Tastenkürzel – exakt dieselben Wege und Sperren wie die Buttons.
             kbRef.current = {
                 toggleLog: () => setLogOpen(v => !v),
-                escape: () => { if (auraTarget) placeAuraLoose(); if (libView) closeLibView(libView.shuffle); setPtEdit(null); setCounterPick(null); setShowKeys(false); setMyMenuPos(null); setCardMenu(null); setLibraryMenu(null); setCmdDmgOpen(false); setManaChoice(null); setViewingZone(null); setTopCardView(null); },
+                escape: () => { if (auraTarget) placeAuraLoose(); if (libView) closeLibView(libView.shuffle); setPtEdit(null); setCounterPick(null); setShowKeys(false); setMyMenuPos(null); setCardMenu(null); setLibraryMenu(null); setCmdDmgOpen(false); setManaChoice(null); setViewingZone(null); setTopCardView(null); setUnderPick(null); setUnderView(null); },
                 toggleHelp: () => setShowKeys(v => !v),
                 space: () => {
                     // Während der Aura-Zielwahl nichts weiterschalten (Esc legt die Aura ohne Ziel ab)
@@ -6992,7 +7508,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 token: () => setTokenModalOpen(true),
                 // increment statt myState.life + d: beim Gedrückthalten (Auto-Repeat) kommen Tasten schneller als
                 // der Snapshot zurück – mit dem lokalen Wert gingen Schritte verloren.
-                life: (d) => updateMyState({ life: increment(d) }),
+                life: (d) => updateMyState({ life: increment(d) }, { undo: 'Leben', kind: 'life', lifeDelta: d }),
+                undo: () => doUndo(),
                 hold: () => {
                     if (hold) { if (iHold || mayControlTurn) releaseHold(); return; }
                     if (!mayControlTurn && activePlayerId) requestHold();
@@ -7008,6 +7525,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 ['+ / −', 'Leben +1 / −1'],
                 ['X', 'Moment! / Weiter geben'],
                 ['L', 'Spielprotokoll ein/aus'],
+                ['U / Strg+Z', 'Rückgängig (eigene Aktion, Mac: ⌘Z)'],
                 ['Esc', 'Menüs und Fenster schließen'],
                 ['?', 'Diese Übersicht ein/aus'],
             ];
@@ -7016,7 +7534,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                 <div className="h-full w-full relative bg-gray-900 overflow-hidden flex flex-col">
                     {/* Global notification toasts */}
                     <NotificationToasts />
-                    <HintStack hints={hints}
+                    <HintStack hints={hints} stackOpen={(lobbyState?.stack || []).length > 0}
                         onDraw={(h) => { drawCard(); addToast(`📖 ${h.cardName}: Karte gezogen`, 'blue'); setHints(p => p.filter(x => x.id !== h.id)); }}
                         onDismiss={(h) => setHints(p => p.filter(x => x.id !== h.id))}
                         onAction={(h) => { setHints(p => p.filter(x => x.id !== h.id)); runHintAction(h); }} />
@@ -7215,7 +7733,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                     )}
                     {cmdPendingShown.length > 0 && (() => {
                         const entry = cmdPendingShown[0];
-                        const card = (myState[entry.zone] || []).find(c => c.instanceId === entry.instanceId);
+                        const card = pendZoneCards(myState, entry).find(c => c.instanceId === entry.instanceId);
                         return <CommanderChoiceModal key={entry.instanceId} entry={entry} card={card} onChoose={(toCmd) => resolveCmdChoice(entry, toCmd)} />;
                     })()}
                     {(() => {
@@ -7377,7 +7895,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                 <span className="text-purple-300 text-xs font-bold w-6 text-center">
                                                     {isTopOfStack ? '▲' : index + 1}
                                                 </span>
-                                                <img 
+                                                {!entry.card.image_url ? (
+                                                    // Auslöser ohne Bild der Quelle: neutrale Onyx-Gold-Kachel mit dem Namen der Quelle
+                                                    <div data-testid="stack-trigger-tile" title={entry.triggerText || entry.card.name}
+                                                        onMouseEnter={() => setHoveredCard(null)}
+                                                        className={`flex-shrink-0 rounded shadow-lg cursor-default flex flex-col items-center justify-center text-center ${isTopOfStack ? '' : 'opacity-60'}`}
+                                                        style={{ width: 80, height: 112, padding: 6, background: 'radial-gradient(circle at 50% 35%, #2a2416 0%, #14120e 75%)', border: '1px solid #d4b46a', boxShadow: 'inset 0 0 0 3px #0d0c0a, inset 0 0 0 4px rgba(212,180,106,.35), 0 4px 10px rgba(0,0,0,.6)', color: '#f1e6c8' }}>
+                                                        <span style={{ fontSize: 22, lineHeight: 1, color: '#d4b46a' }}>⚡</span>
+                                                        <span style={{ fontSize: 10, fontWeight: 'bold', lineHeight: 1.15, marginTop: 6, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 4, WebkitBoxOrient: 'vertical', wordBreak: 'break-word' }}>{entry.card.name || 'Auslöser'}</span>
+                                                        <span style={{ fontSize: 8, color: '#a0967f', marginTop: 4, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Auslöser</span>
+                                                    </div>
+                                                ) : <img 
                                                     src={entry.card.image_url} 
                                                     alt={entry.card.name}
                                                     className={`w-20 rounded shadow-lg border border-purple-400 cursor-pointer ${isTopOfStack ? '' : 'opacity-60'}`}
@@ -7390,7 +7918,7 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                         e.preventDefault();
                                                         setCardMenu({ x: e.clientX, y: e.clientY, card: entry.card, zone: 'stack' });
                                                     }}
-                                                />
+                                                />}
                                                 <div className="flex flex-col gap-1">
                                                     <span className="text-[10px] text-gray-400">{entry.ownerName}
                                                         {entry.isCopy && <span data-testid="stack-copy-badge" className="ml-1 text-sky-300 font-bold">· Kopie</span>}
@@ -7637,14 +8165,21 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                         return (
                             <Modal isOpen={true} onClose={() => setViewingZone(null)} title={`${title} (${cards.length})`}>
                                 <div className="grid grid-cols-4 gap-4" data-testid="zone-viewer" data-zone-name={zoneName}>
-                                    {cards.map((card, idx) => (
+                                    {cards.map((card, idx) => (isOpp && card.faceDown) ? (
+                                        // Verdeckte Karte eines Mitspielers: nur die Rückseite, kein Name, keine Aktionen
+                                        <div key={card.instanceId || idx} className="relative" data-card-name="verdeckt" data-testid="facedown-card" title="Verdeckte Karte">
+                                            <CardImage isBack className="w-full" style={{ aspectRatio: '63 / 88' }} />
+                                        </div>
+                                    ) : (
                                         <div key={card.instanceId || idx} className="relative group" data-card-name={cardName(card)}
                                             onContextMenu={(e) => { e.preventDefault(); setHoveredCard(null); setCardMenu({ x: e.clientX, y: e.clientY, card, zone: isOpp ? 'opp_bf' : zoneName }); }}
                                             onMouseEnter={() => setHoveredCard(previewOf(card))} onMouseLeave={() => setHoveredCard(null)}>
                                             <img src={card.image_url} alt={cardName(card)} className="w-full rounded-lg shadow-lg" style={{ minHeight: 60, background: '#1f2937' }} />
                                             {!card.image_url && <div className="absolute inset-x-0 top-2 text-center text-[11px] text-gray-300 px-1">{cardName(card)}</div>}
+                                            {card.faceDown && <span data-testid="facedown-mine" className="absolute left-1 top-1 rounded pointer-events-none" style={{ fontSize: 10, fontWeight: 'bold', padding: '1px 5px', color: '#f1e6c8', background: 'rgba(13,12,10,0.9)', border: '1px solid #d4b46a' }} title="Für die Mitspieler verdeckt">🂠 verdeckt</span>}
                                             {!isOpp && (
                                                 <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 touch-show flex flex-col items-center justify-center gap-1 transition-opacity">
+                                                    {card.faceDown && <button onClick={() => revealExiled(card)} className={`${btn} bg-yellow-700 hover:bg-yellow-600`} title="Karte für alle aufdecken">Aufdecken</button>}
                                                     {freeCast
                                                         ? <button onClick={() => { setHoveredCard(null); setViewingZone(null); castSpell(card, zoneName, { free: true, exileAfter: false }); }} className={`${btn} bg-green-600 hover:bg-green-500`} title="Ohne Manakosten wirken – auf den Stack">Kostenlos wirken</button>
                                                         : <button onClick={() => { setHoveredCard(null); if (!isLand(frontFace(card))) setViewingZone(null); playFromZone(card, zoneName); }} className={`${btn} bg-green-600 hover:bg-green-500`} title={isLand(frontFace(card)) ? 'Als Land spielen' : 'Wirken – auf den Stack'}>Spielen</button>}
@@ -7672,6 +8207,49 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 </div>
                             </Modal>
                         );
+                    })()}
+
+                    {underPick && (() => {
+                        const host = myPermanents().find(c => c.instanceId === underPick.hostId);
+                        if (!host) { setTimeout(() => setUnderPick(null), 0); return null; }
+                        return (
+                            <Modal isOpen={true} onClose={() => { setUnderPick(null); setHoveredCard(null); }} title={`Karte verdeckt unter ${cardName(host)} legen`}>
+                                <div data-testid="under-pick" className="flex flex-col gap-3">
+                                    <p className="text-gray-300 text-sm m-0">Welche Handkarte? Die Mitspieler sehen nur die Rückseite.</p>
+                                    <div className="flex flex-wrap gap-3">
+                                        {(myState.hand || []).map(c => (
+                                            <button key={c.instanceId} type="button" data-testid="under-pick-card" data-card-name={cardName(c)}
+                                                onClick={() => { setUnderPick(null); setHoveredCard(null); putUnder(host, 'hand', c); }}
+                                                onMouseEnter={() => setHoveredCard(previewOf(c))} onMouseLeave={() => setHoveredCard(null)}
+                                                className="flex flex-col items-center gap-1 bg-gray-900 hover:bg-gray-950 border border-solid border-yellow-700/60 hover:border-yellow-400 rounded-lg p-2 cursor-pointer w-28">
+                                                <img src={c.image_url} alt={cardName(c)} className="w-24 rounded" style={{ minHeight: 60, background: '#1f2937' }} />
+                                                <span className="text-[11px] text-yellow-100 font-bold leading-tight text-center">{cardName(c)}</span>
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            </Modal>
+                        );
+                    })()}
+
+                    {underView && (() => {
+                        const host = myPermanents().find(c => c.instanceId === underView.hostId);
+                        if (!host) { setTimeout(() => setUnderView(null), 0); return null; }
+                        return <UnderViewModal host={host} free={underView.free} onHover={setHoveredCard}
+                            onFree={(v) => setUnderView(uv => uv ? { ...uv, free: v } : uv)}
+                            onClose={() => { setUnderView(null); setHoveredCard(null); }}
+                            onPlay={(u) => playUnder(host.instanceId, u, underView.free)}
+                            onMove={(u, dest) => { setHoveredCard(null); moveUnder(host.instanceId, u.instanceId, dest); }} />;
+                    })()}
+
+                    {/* Hideaway: erst wenn keine Land-Auswahl mehr offen ist; nach den Zonen-/Bibliotheksfenstern im DOM, damit es darüber liegt */}
+                    {hideawayQueue.length > 0 && !landETBModal && (() => {
+                        const entry = hideawayQueue[0];
+                        const ids = (entry.ids = entry.ids || (myState.library || []).slice(0, entry.n).map(c => c.instanceId));
+                        const cards = ids.map(id => (myState.library || []).find(c => c.instanceId === id)).filter(Boolean);
+                        return <HideawayModal key={entry.hostId} entry={entry} cards={cards} onHover={setHoveredCard}
+                            onSkip={() => { setHoveredCard(null); setHideawayQueue(q => q.filter(x => x !== entry)); logEvent(`Hideaway von ${entry.hostName} übersprungen`); }}
+                            onConfirm={(chosenId, random) => resolveHideaway(entry, ids, chosenId, random)} />;
                     })()}
 
                     {leaveGameModal && (
@@ -7869,14 +8447,14 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                     {activePlayerId === user.uid && <ActiveTurnBadge />}
                                 </div>
                                 <div className="flex items-center justify-between my-1">
-                                    <button onClick={() => updateMyState({ life: myState.life - 1 })} title="Leben −1 (−)" aria-label="Leben −1" className="w-8 h-8 rounded-full bg-red-700 hover:bg-red-600 border border-solid border-red-500/60 text-white text-lg font-bold leading-none shadow">−</button>
+                                    <button onClick={() => updateMyState({ life: increment(-1) }, { undo: 'Leben', kind: 'life', lifeDelta: -1 })} title="Leben −1 (−)" aria-label="Leben −1" className="w-8 h-8 rounded-full bg-red-700 hover:bg-red-600 border border-solid border-red-500/60 text-white text-lg font-bold leading-none shadow">−</button>
                                     <div className="flex flex-col items-center leading-none">
                                         <span className="text-green-400 font-title font-bold text-3xl">{myState.life}</span>
                                         <span className="text-gray-400 text-[9px] uppercase tracking-wider mt-0.5">Leben</span>
                                     </div>
-                                    <button onClick={() => updateMyState({ life: myState.life + 1 })} title="Leben +1 (+)" aria-label="Leben +1" className="w-8 h-8 rounded-full bg-green-700 hover:bg-green-600 border border-solid border-green-500/60 text-white text-lg font-bold leading-none shadow">+</button>
+                                    <button onClick={() => updateMyState({ life: increment(1) }, { undo: 'Leben', kind: 'life', lifeDelta: 1 })} title="Leben +1 (+)" aria-label="Leben +1" className="w-8 h-8 rounded-full bg-green-700 hover:bg-green-600 border border-solid border-green-500/60 text-white text-lg font-bold leading-none shadow">+</button>
                                 </div>
-                                <ManaPool compact pool={manaPool} onAdd={addMana} onRemove={removeMana} onClear={clearMana} />
+                                <ManaPool compact pool={manaPool} onAdd={(s) => { pushUndo('Mana', 'mana'); addMana(s); }} onRemove={(s) => { pushUndo('Mana', 'mana'); removeMana(s); }} onClear={() => { pushUndo('Mana geleert'); clearMana(); }} />
                                 {myEmblems.length > 0 && (
                                     <div className="flex gap-1 mt-1.5 overflow-hidden whitespace-nowrap">
                                         {myEmblems.map(e => (
@@ -7937,9 +8515,17 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 })()}
                             </div>
                             {myMenuPos && ReactDOM.createPortal(
-                                <div ref={myMenuRef} role="menu" style={{ position: 'fixed', zIndex: 9999, left: myMenuPos.left, top: myMenuPos.top, width: 180 }}
+                                <div ref={myMenuRef} role="menu" style={{ position: 'fixed', zIndex: 9999, left: myMenuPos.left, top: myMenuPos.top, width: 240 }}
                                     className="bg-gray-900 border border-solid border-yellow-700/60 rounded-lg shadow-2xl p-1 flex flex-col gap-1"
                                 >
+                                    {/* Hülle trägt den Tooltip auch im deaktivierten Zustand (deaktivierte Knöpfe zeigen ihn nicht überall) */}
+                                    <span className="block" title={undoTop ? `Rückgängig: ${undoTop.label} (U / Strg+Z)` : 'Nichts rückgängig zu machen'}>
+                                        <button role="menuitem" data-testid="undo-btn" disabled={!undoTop}
+                                            onClick={() => { setMyMenuPos(null); doUndo(); }}
+                                            title={undoTop ? `Rückgängig: ${undoTop.label} (U / Strg+Z)` : 'Nichts rückgängig zu machen'}
+                                            className={`w-full text-left px-3 py-1.5 rounded text-sm font-bold bg-transparent border-0 transition-colors truncate ${undoTop ? 'text-yellow-200 hover:bg-gray-800' : 'text-gray-600'}`}
+                                        >↶ Rückgängig{undoTop ? `: ${undoTop.label}` : ''}</button>
+                                    </span>
                                     <button role="menuitem" onClick={openCmdDmg} className="w-full text-left px-3 py-1.5 rounded text-sm font-bold text-blue-400 bg-transparent border-0 hover:bg-gray-800 transition-colors">Commander-Schaden</button>
                                     <button role="menuitem" onClick={() => { setMyMenuPos(null); setShowKeys(true); }} className="w-full text-left px-3 py-1.5 rounded text-sm font-bold text-yellow-300 bg-transparent border-0 hover:bg-gray-800 transition-colors">Tastenkürzel (?)</button>
                                     <button role="menuitem" onClick={() => { setMyMenuPos(null); handleLeaveGame(); }} className="w-full text-left px-3 py-1.5 rounded text-sm font-bold text-white bg-red-600 hover:bg-red-500 border-0 transition-colors">Spiel verlassen</button>
@@ -7972,8 +8558,8 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                         <span style={{ color: dmg >= 21 ? '#f87171' : '#fca5a5', fontWeight: 'bold', flexShrink: 0 }}>{dmg}{dmg >= 21 ? ' ☠' : ''}</span>
                                                     </div>
                                                     <div style={{ display: 'flex', gap: 4 }}>
-                                                        <button onClick={() => updateMyState({ commanderDamage: { ...(myState.commanderDamage || {}), [cmdr.instanceId]: dmg + 1 }, life: myState.life - 1 })} style={{ flex: 1, background: '#dc2626', color: 'white', border: 'none', borderRadius: 4, padding: '4px 0', cursor: 'pointer', fontSize: 11 }}>+</button>
-                                                        <button onClick={() => { if (dmg > 0) updateMyState({ commanderDamage: { ...(myState.commanderDamage || {}), [cmdr.instanceId]: dmg - 1 }, life: myState.life + 1 }); }} style={{ flex: 1, background: '#16a34a', color: 'white', border: 'none', borderRadius: 4, padding: '4px 0', cursor: dmg > 0 ? 'pointer' : 'not-allowed', opacity: dmg > 0 ? 1 : 0.4, fontSize: 11 }} disabled={!(dmg > 0)}>-</button>
+                                                        <button onClick={() => updateMyState({ commanderDamage: { ...(myState.commanderDamage || {}), [cmdr.instanceId]: dmg + 1 }, life: myState.life - 1 }, { undo: `Commander-Schaden ${cmdr.name}` })} style={{ flex: 1, background: '#dc2626', color: 'white', border: 'none', borderRadius: 4, padding: '4px 0', cursor: 'pointer', fontSize: 11 }}>+</button>
+                                                        <button onClick={() => { if (dmg > 0) updateMyState({ commanderDamage: { ...(myState.commanderDamage || {}), [cmdr.instanceId]: dmg - 1 }, life: myState.life + 1 }, { undo: `Commander-Schaden ${cmdr.name}` }); }} style={{ flex: 1, background: '#16a34a', color: 'white', border: 'none', borderRadius: 4, padding: '4px 0', cursor: dmg > 0 ? 'pointer' : 'not-allowed', opacity: dmg > 0 ? 1 : 0.4, fontSize: 11 }} disabled={!(dmg > 0)}>-</button>
                                                     </div>
                                                 </div>
                                             );
@@ -8053,9 +8639,12 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                 >
                                     <h4 className="text-blue-400 text-xs font-bold mb-1">Exil ({myState.exile.length})</h4>
                                     {myState.exile[0] ? (
-                                        <CardImage src={myState.exile[0].image_url} className="w-12 h-16"
-                                            onMouseEnter={() => setHoveredCard(myState.exile[0].image_url)}
-                                            onMouseLeave={() => setHoveredCard(null)} />
+                                        <div className="relative">
+                                            <CardImage src={myState.exile[0].image_url} className="w-12 h-16" style={myState.exile[0].faceDown ? { filter: 'brightness(0.55)' } : undefined}
+                                                onMouseEnter={() => setHoveredCard(myState.exile[0].image_url)}
+                                                onMouseLeave={() => setHoveredCard(null)} />
+                                            {myState.exile[0].faceDown && <span className="absolute inset-x-0 bottom-0 text-center pointer-events-none" style={{ fontSize: 8, fontWeight: 'bold', color: '#f1e6c8', background: 'rgba(13,12,10,0.85)', borderTop: '1px solid #8a7340' }}>verdeckt</span>}
+                                        </div>
                                     ) : <div className="w-12 h-16 bg-black/50 rounded border border-gray-600"></div>}
                                 </div>
                             </div>
@@ -8193,8 +8782,9 @@ const runTx = (fn) => runTransaction(db, (tx) => fn({
                                                                 className="bg-gray-900/80 backdrop-blur-sm p-2 rounded-lg border border-yellow-700/50 cursor-pointer hover:bg-gray-900 flex-1 flex flex-col items-center justify-center shadow-lg"
                                                             >
                                                                 <h4 className="text-red-400 text-xs font-bold mb-1">{label} ({opp[zone]?.length || 0})</h4>
-                                                                {top ? (
-                                                                    <CardImage src={top.image_url} className="w-12 h-16"
+                                                                {top ? (top.faceDown
+                                                                    ? <span title="Verdeckte Karte"><CardImage isBack className="w-12 h-16" /></span>
+                                                                    : <CardImage src={top.image_url} className="w-12 h-16"
                                                                         onMouseEnter={() => setHoveredCard(top.image_url)}
                                                                         onMouseLeave={() => setHoveredCard(null)} />
                                                                 ) : <div className="w-12 h-16 bg-black/50 rounded border border-gray-600"></div>}
