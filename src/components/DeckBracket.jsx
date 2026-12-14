@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { comboUrl, estimateBracket, findCombos } from '../spellbook'
+import { comboUrl, estimateBracket, findCombos, GC_CATS } from '../spellbook'
 import { loadSuggestions } from '../edhrec'
 import { analyzeSynergy } from '../synergy'
 import { suggestTags, tagKey } from '../categories'
@@ -80,7 +80,7 @@ function powerOf(deck, commanders, rows, combos, edh) {
   return { score, plays, edge, f }
 }
 
-const NAMES = { 1: 'Exhibition', 2: 'Core', 3: 'Upgraded', 4: 'Optimized', 5: 'cEDH' }
+const NAMES = { 1: 'Exhibition', 2: 'Battlecruiser', 3: 'Clash', 4: 'High-Power', 5: 'Unlimited' }
 const SB_TAG = {
   E: 'Exhibition', C: 'Core', O: 'Oddball (ungewöhnlich)', P: 'Powerful (stark)', S: 'Spicy (scharf)', R: 'Ruthless (gnadenlos)', B: 'enthält gebannte Karten',
 }
@@ -111,13 +111,21 @@ export default function DeckBracket({ deck, commanders, rows }) {
   const twoCard = combos.filter((c) => c.definitelyTwoCard)
   const comboMld = combos.filter((c) => c.massLandDenial)
 
+  // Regeln laut Commander Brackets Beta Update vom 14.12.2026
+  const fast = gc.filter((c) => c.gcCat === 'fastmana')
   let min = 2
   const why = []
-  if (gc.length) { min = 3; why.push(`${gc.length} Game Changer (Bracket 3 erlaubt bis zu 3)`) }
-  if (gc.length > 3) { min = 4; why[why.length - 1] = `${gc.length} Game Changer – mehr als 3 nur ab Bracket 4` }
-  if (mld.length || comboMld.length) { min = 4; why.push('Massen-Landzerstörung – erst ab Bracket 4') }
-  if (twoCard.length) { min = Math.max(min, 3); why.push(`${twoCard.length} Zwei-Karten-Combo(s) – in Bracket 3 nur, wenn sie nicht früh im Spiel greifen`) }
-  if (extra.length > 1) why.push('Mehrere Extra-Züge – Ketten von Extra-Zügen sind erst ab Bracket 4 vorgesehen')
+  const need = (b, text) => { min = Math.max(min, b); why.push(text) }
+  if (gc.length) {
+    if (gc.length > 6) need(5, `${gc.length} Game Changer – Bracket 4 erlaubt höchstens 6`)
+    else if (gc.length > 3) need(4, `${gc.length} Game Changer – Bracket 3 erlaubt höchstens 3, Bracket 4 bis zu 6`)
+    else need(3, `${gc.length} Game Changer (Bracket 3 erlaubt bis zu 3)`)
+  }
+  if (fast.length > 3) need(5, `${fast.length} Fast-Mana-Game-Changer – Bracket 4 erlaubt höchstens 3`)
+  else if (fast.length) need(4, `${fast.length} Fast-Mana-Game-Changer (${fast.map((c) => c.card.name).join(', ')}) – in Bracket 3 nicht erlaubt`)
+  if (mld.length || comboMld.length) need(5, 'Massen-Landzerstörung – nur in Bracket 5')
+  if (twoCard.length) need(4, `${twoCard.length} Zwei-Karten-Combo(s) – in Bracket 1–3 gar nicht erlaubt`)
+  if (extra.length > 1) need(4, 'Mehrere Extra-Züge – Ketten von Extra-Zügen erst ab Bracket 4')
   if (!why.length) why.push('Keine Game Changer, keine Landzerstörung, keine Zwei-Karten-Combos – passt zu Bracket 1–2 (Bracket 1 hängt vom Thema/Anspruch ab)')
 
   const power = powerOf(deck, commanders, rows, deckCombos, edh)
@@ -127,14 +135,14 @@ export default function DeckBracket({ deck, commanders, rows }) {
     <div className="bracket">
       <div className="bracket-head">
         <div className={`bracket-badge b${min}`}>
-          <span className="bracket-num">{min === 2 && !gc.length && !twoCard.length ? '1–2' : min}{min === 4 ? '+' : ''}</span>
-          <span className="bracket-name">Bracket · {min === 2 ? 'Exhibition / Core' : NAMES[min]}</span>
+          <span className="bracket-num">{min === 2 && !gc.length && !twoCard.length ? '1–2' : min}</span>
+          <span className="bracket-name">Bracket · {min === 2 ? 'Exhibition / Battlecruiser' : NAMES[min]}</span>
         </div>
         <div className="bracket-why">
-          <b>Mindest-Bracket nach den offiziellen Regeln <Info>Die offiziellen Commander-Brackets: Bracket 1–2 ohne Game Changer, Massen-Landzerstörung und frühe Zwei-Karten-Combos; Bracket 3 erlaubt bis zu 3 Game Changer; ab Bracket 4 ist alles erlaubt. Die Game-Changer-Liste kommt von Scryfall.</Info></b>
+          <b>Mindest-Bracket nach den offiziellen Regeln <Info>Offizielle Commander-Brackets (Stand 14.12.2026): 1 Exhibition und 2 Battlecruiser ohne Game Changer; 3 Clash bis zu 3 Game Changer, kein Fast Mana, keine Zwei-Karten-Combos; 4 High-Power bis zu 6 Game Changer (davon max. 3 Fast Mana), Combos und Extra-Züge erlaubt; 5 Unlimited ohne Grenzen. Massen-Landzerstörung nur in Bracket 5.</Info></b>
           <ul>{why.map((w) => <li key={w}>{w}</li>)}</ul>
           {res?.bracketTag && <p className="muted small">Commander Spellbook stuft das Deck ein als: <b>{SB_TAG[res.bracketTag] || res.bracketTag}</b></p>}
-          <p className="muted small">Game Changer laut offizieller Liste (Scryfall), Landzerstörung und Extra-Züge anhand des Kartentexts.</p>
+          <p className="muted small">Game Changer laut offizieller Liste vom 14.12.2026 (59 Karten in 5 Kategorien), Landzerstörung und Extra-Züge anhand des Kartentexts.</p>
         </div>
         <button className="btn small" onClick={run}>Neu prüfen</button>
       </div>
@@ -174,7 +182,7 @@ export default function DeckBracket({ deck, commanders, rows }) {
       {!res && !error && <p className="muted small">Prüfe Deck …</p>}
       {res && (
         <div className="bracket-lists">
-          <List title="Game Changer" items={gc.map((c) => c.card.name)} />
+          <List title="Game Changer" items={gc.map((c) => `${c.card.name} · ${GC_CATS[c.gcCat] || ''}`)} />
           <List title="Gebannt" items={banned.map((c) => c.card.name)} bad />
           <List title="Massen-Landzerstörung" items={mld.map((c) => c.card.name)} bad />
           <List title="Extra-Züge" items={extra.map((c) => c.card.name)} />

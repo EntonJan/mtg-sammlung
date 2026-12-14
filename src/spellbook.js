@@ -1,6 +1,5 @@
 // Combos (Daten von Commander Spellbook, täglich beim Deploy vorbereitet) + Bracket-Einschätzung – alles lokal berechnet
 import { get, set } from 'idb-keyval'
-import { sfFetch } from './scryfall'
 
 const KEY = 'combos-v2'
 let dbP = null
@@ -67,33 +66,31 @@ export async function findCombos(commanders, rows) {
   return { included: included.sort(byPop).map((c) => toVariant(db, c)), almost: almost.sort(byPop).slice(0, 300).map((c) => toVariant(db, c)) }
 }
 
-// Game Changer laut Scryfall (offizielle Liste), wöchentlich aufgefrischt
-const GC_KEY = 'gamechangers-v1'
-async function gameChangers() {
-  const cached = await get(GC_KEY)
-  if (cached && Date.now() - cached.at < 7 * 864e5) return new Set(cached.ids)
-  try {
-    const ids = []
-    let url = 'https://api.scryfall.com/cards/search?q=is%3Agamechanger&unique=cards'
-    while (url) {
-      const r = await sfFetch(url)
-      if (!r.ok) break
-      const j = await r.json()
-      ids.push(...j.data.map((c) => c.oracle_id))
-      url = j.has_more ? j.next_page : null
-    }
-    if (ids.length) await set(GC_KEY, { at: Date.now(), ids })
-    return new Set(ids)
-  } catch { return new Set(cached?.ids || []) }
+// Offizielle Game-Changer-Liste (Commander Brackets Beta Update, 14.12.2026) mit Kategorien.
+// Fest eingetragen statt von Scryfall geladen, damit Änderungen sofort und exakt gelten.
+export const GC_UPDATED = '14.12.2026'
+export const GC_CATS = {
+  disruption: 'Disruption', tutor: 'Tutor', resource: 'Ressourcenvorteil', fastmana: 'Permanentes Fast Mana', combo: 'Combo-Teil',
 }
+const GC_LIST = {
+  disruption: ['Aura Shards', 'Braids, Cabal Minion', 'Cyclonic Rift', 'Drannith Magistrate', 'Farewell', 'Fierce Guardianship', 'Force of Will', 'Glacial Chasm', 'Grand Arbiter Augustin IV', 'Humility', 'Narset, Parter of Veils', 'Notion Thief', 'Opposition Agent', 'Orcish Bowmasters', "Teferi's Protection", 'Tergrid, God of Fright', 'The Tabernacle at Pendrell Vale'],
+  tutor: ['Crop Rotation', 'Demonic Consultation', 'Demonic Tutor', 'Enlightened Tutor', 'Entomb', 'Gamble', 'Gifts Ungiven', 'Imperial Seal', 'Intuition', 'Mystical Tutor', 'Natural Order', 'Survival of the Fittest', 'Tainted Pact', 'Vampiric Tutor', 'Worldly Tutor'],
+  resource: ["Bolas's Citadel", 'Field of the Dead', 'Griselbrand', "Jeska's Will", 'Mana Drain', 'Necropotence', 'Rhystic Study', 'Seedborn Muse', 'Smothering Tithe', 'Sylvan Primordial', 'The One Ring'],
+  fastmana: ['Ancient Tomb', 'Chrome Mox', "Gaea's Cradle", 'Gemstone Caverns', 'Grim Monolith', "Lion's Eye Diamond", 'Mana Vault', "Mishra's Workshop", 'Mox Amber', 'Mox Diamond', 'Mox Opal', "Serra's Sanctum"],
+  combo: ['Ad Nauseam', 'Displacer Kitten', "Thassa's Oracle", 'Underworld Breach'],
+}
+const gcNorm = (n) => (n || '').split(' // ')[0].toLowerCase().replace(/[^a-z0-9]/g, '')
+const GC_MAP = new Map(Object.entries(GC_LIST).flatMap(([cat, names]) => names.map((n) => [gcNorm(n), cat])))
+// Kategorie eines Game Changers (oder undefined)
+export const gcCategory = (name) => GC_MAP.get(gcNorm(name))
 
 const MLD = /destroy all lands|destroy all nonbasic lands|each player sacrifices (all|\w+) lands|return all lands|exile all lands|lands don.t untap|destroy all permanents/i
 const EXTRA = /take an extra turn|extra turn after this one/i
 
 export async function estimateBracket(commanders, rows) {
-  const [gc, combos] = await Promise.all([gameChangers(), findCombos(commanders, rows).catch(() => ({ included: [] }))])
+  const combos = await findCombos(commanders, rows).catch(() => ({ included: [] }))
   const all = [...commanders.map((c) => ({ card: c })), ...rows]
-  const flag = (r) => ({ card: { name: r.card.name }, quantity: r.qty || 1, gameChanger: gc.has(r.card.oracleId), banned: r.card.legalCmd === 'banned', massLandDenial: MLD.test(r.card.text || ''), extraTurn: EXTRA.test(r.card.text || '') })
+  const flag = (r) => ({ card: { name: r.card.name }, quantity: r.qty || 1, gameChanger: !!gcCategory(r.card.name), gcCat: gcCategory(r.card.name), banned: r.card.legalCmd === 'banned', massLandDenial: MLD.test(r.card.text || ''), extraTurn: EXTRA.test(r.card.text || '') })
   const cards = all.map(flag).filter((c) => c.gameChanger || c.banned || c.massLandDenial || c.extraTurn)
   const two = combos.included.filter((v) => v.uses.length === 2)
   return { cards, combos: two.map((v) => ({ combo: v, relevant: true, definitelyTwoCard: true })) }

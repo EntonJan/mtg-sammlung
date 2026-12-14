@@ -826,3 +826,4 @@ header .user { flex: none; }
 .deck-head.k-head { flex-wrap: wrap; row-gap: 2px; }
 .deck-head.k-head h2 { flex: 0 1 auto; }
 .deck-head.k-head .deck-stats { order: 3; flex: 1 1 100%; }
+.bracket-badge.b5 .bracket-num { color: #d0566a; }
