@@ -67,10 +67,12 @@ export default function SellView({ entries, decks, cards, deNames = {}, onMoveMa
     onMoveMany(list.map((r) => ({ id: r.id, finish: r.finish, qty: r.qty, from: sellBinder.id })), 'collection')
     setSel(new Set())
   }
-  const sold = (list) => {
-    onSold(sellBinder.id, list.map((r) => ({ id: r.id, finish: r.finish, qty: r.qty, price: priceOf(r) })))
-    setSel(new Set()); setConfirmSold(false)
+  // all = alle Exemplare der Zeile, sonst genau 1 Exemplar je Zeile
+  const sold = (list, all = true) => {
+    onSold(sellBinder.id, list.map((r) => ({ id: r.id, finish: r.finish, qty: all ? r.qty : 1, price: priceOf(r) })))
+    setSel(new Set()); setConfirmSold(false); setConfirmRow(null)
   }
+  const [confirmRow, setConfirmRow] = useState(null)
   const copyList = async (list) => {
     const text = list.map((r) => `${r.qty}x ${r.card.name} (${r.card.set.toUpperCase()} #${r.card.num})${r.finish !== 'normal' ? ` ${FINISH_LABEL[r.finish]}` : ''} – ${euro(priceOf(r))}`).join('\n')
     try { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500) } catch { /* egal */ }
@@ -138,7 +140,10 @@ export default function SellView({ entries, decks, cards, deNames = {}, onMoveMa
             {tab === 'listed' && <>
               {confirmSold
                 ? <><span className="small">Wirklich als verkauft austragen?</span>
-                    <button className="btn small primary" onClick={() => sold(selRows)}>Ja, verkauft</button>
+                    {selRows.some((r) => r.qty > 1) ? <>
+                      <button className="btn small primary" onClick={() => sold(selRows, false)}>Je 1 verkauft</button>
+                      <button className="btn small" onClick={() => sold(selRows, true)}>Alle Exemplare verkauft</button>
+                    </> : <button className="btn small primary" onClick={() => sold(selRows)}>Ja, verkauft</button>}
                     <button className="btn small ghost" onClick={() => setConfirmSold(false)}>Abbrechen</button></>
                 : <button className="btn small primary" onClick={() => setConfirmSold(true)}>Als verkauft markieren</button>}
               <button className="btn small" onClick={() => backToCollection(selRows)}>Zurück in die Sammlung</button>
@@ -176,6 +181,12 @@ export default function SellView({ entries, decks, cards, deNames = {}, onMoveMa
                   ) : <span className="price">{euro(r.price)}</span>}
                   <a className="btn small cm-btn" href={cardmarketUrl(r.card)} target="_blank" rel="noreferrer" title="Auf Cardmarket ansehen"><span className="cm-long">Cardmarket </span><span className="cm-short">CM </span>↗</a>
                   {tab === 'free' && <button className="btn small" onClick={() => toSell([r], false)} title="1 Exemplar in den Verkaufsordner">→ Verkauf</button>}
+                  {tab === 'listed' && (confirmRow === keyOf(r)
+                    ? <span className="sold-confirm">
+                        <button className="btn small primary" onClick={() => sold([r], false)} title="Genau 1 Exemplar als verkauft austragen">✓ 1 verkauft</button>
+                        <button className="btn small ghost" onClick={() => setConfirmRow(null)} aria-label="Abbrechen">×</button>
+                      </span>
+                    : <button className="btn small" onClick={() => setConfirmRow(keyOf(r))} title={r.qty > 1 ? `1 von ${r.qty} Exemplaren als verkauft austragen` : 'Als verkauft austragen'}>Verkauft</button>)}
                 </div>
               )
             })}

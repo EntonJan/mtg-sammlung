@@ -577,3 +577,4 @@ body.native header { padding-top: max(10px, env(safe-area-inset-top)); }
 .cm-price-row b { font-size: 1.15em; }
 .cm-price-btns { display: flex; gap: 6px; flex-wrap: wrap; }
 .cm-price .cm-link { opacity: .8; }
+.sold-confirm { display: inline-flex; gap: 4px; }
